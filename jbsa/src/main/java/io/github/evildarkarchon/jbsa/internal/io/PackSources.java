@@ -19,46 +19,17 @@ public final class PackSources {
   private PackSources() {}
 
   /**
-   * Attributes lazy source revalidation and read failures to their final logical processing slot.
+   * Consumes one planned source at its logical processing slot, structuring raw consumption I/O
+   * faults while passing structured failures and stop signals through unchanged.
    *
    * @param context the entry's PROCESSING location, at its source (ADR-0006)
    */
   public static void consume(Entry entry, Reader reader, IoContext context) throws IOException {
     try {
       entry.payload().consume(reader, context);
-    } catch (ArchiveException failure) {
-      if (failure.primaryFailure().phase() != OperationPhase.PREFLIGHT) throw failure;
-      var diagnostics =
-          failure.diagnostics().stream()
-              .map(
-                  d ->
-                      new Diagnostic(
-                          d.identifier(),
-                          d.severity(),
-                          Operation.PACK,
-                          OperationPhase.PROCESSING,
-                          d.location(),
-                          d.values(),
-                          d.explanation()))
-              .toList();
-      Failure previous = failure.primaryFailure();
-      Failure primary =
-          new Failure(
-              previous.kind(),
-              OperationPhase.PROCESSING,
-              context.ordinal(),
-              previous.diagnosticIdentifier(),
-              previous.location(),
-              previous.cause());
-      throw new ArchiveException(
-          failure.getMessage(),
-          primary,
-          diagnostics,
-          failure.artifacts(),
-          failure.assessment(),
-          failure.secondaryFailures());
     } catch (IOException failure) {
-      // A reader's checkpoint stop comes back unchanged from the entry.
+      // A reader's checkpoint stop or an already structured failure comes back unchanged from the
+      // entry.
       throw context.structure(failure);
     }
   }
@@ -150,19 +121,19 @@ public final class PackSources {
                                 ignored -> {
                                   try (OpenArchive reopened =
                                           ArchiveReaders.open(
-                                              path,
+                                              processing,
                                               new OpenOptions(
                                                   request.compatibilityProfile(),
                                                   request.resourceLimits(),
                                                   Optional.empty()),
-                                              Operation.PACK,
                                               request.diagnosticPolicy());
                                       EntryContent content =
                                           reopened.entry(selected).openContent()) {
                                     reader.read(content);
                                   }
                                   return null;
-                                }),
+                                },
+                                processing),
                         context,
                         encoding),
                     overlay,
@@ -403,7 +374,8 @@ public final class PackSources {
                         }
                       });
                   return null;
-                }),
+                },
+                processing),
         IoContext.source(path.toAbsolutePath().normalize(), Operation.PACK),
         encoding);
   }

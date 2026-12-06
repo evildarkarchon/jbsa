@@ -24,20 +24,14 @@ public final class SourceFile {
   private final Object fileKey;
   private final long size;
   private final FileTime lastModified;
-  private final IoContext context;
-  private final AttributeReader attributeReader;
+  private final AttributeLookup attributeReader;
 
   /** Retains only detached source identity and expected metadata, never a backing handle. */
-  private SourceFile(
-      Path path,
-      BasicFileAttributes attributes,
-      IoContext context,
-      AttributeReader attributeReader) {
+  private SourceFile(Path path, BasicFileAttributes attributes, AttributeLookup attributeReader) {
     this.path = path;
     fileKey = attributes.fileKey();
     size = attributes.size();
     lastModified = attributes.lastModifiedTime();
-    this.context = context;
     this.attributeReader = attributeReader;
   }
 
@@ -48,7 +42,7 @@ public final class SourceFile {
    * @throws IOException only a stop signal, which the structuring entry hands back unchanged
    */
   public static SourceFile plan(Path path) throws IOException {
-    return plan(path, SourceFile::nativeAttributes);
+    return planInternal(path, SourceFile::nativeAttributes);
   }
 
   /**
@@ -56,15 +50,15 @@ public final class SourceFile {
    * after it. Off Windows this is the portable identity, whose birth time tells a recreated file
    * apart from the original even when POSIX hands it the same inode, length, and timestamp.
    */
-  private static BasicFileAttributes nativeAttributes(Path path) throws IOException {
+  private static BasicFileAttributes nativeAttributes(Path path, IoContext context)
+      throws IOException {
     BasicFileAttributes attributes =
         Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
     if (path.getFileSystem() != java.nio.file.FileSystems.getDefault()) return attributes;
     PathIdentity.Snapshot before = PathIdentity.inspect(path);
     attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
     PathIdentity.Snapshot after = PathIdentity.inspect(path);
-    if (before == null || !before.equals(after))
-      throw IoContext.source(path, Operation.PACK).roleFailure("source.changed", null);
+    if (before == null || !before.equals(after)) throw context.roleFailure("source.changed", null);
     return new NativeAttributes(attributes, before);
   }
 
@@ -120,10 +114,16 @@ public final class SourceFile {
   /** Supplies an internal no-follow identity provider for deterministic validation fault tests. */
   static SourceFile plan(Path path, AttributeReader attributeReader) throws IOException {
     Objects.requireNonNull(attributeReader, "attributeReader");
+    return planInternal(path, (candidate, ignored) -> attributeReader.read(candidate));
+  }
+
+  /** Plans one loose source under its PREFLIGHT source context. */
+  private static SourceFile planInternal(Path path, AttributeLookup attributeReader)
+      throws IOException {
     Path absolute = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
     IoContext context = IoContext.source(absolute, Operation.PACK);
     return new SourceFile(
-        absolute, attributes(absolute, context, attributeReader), context, attributeReader);
+        absolute, attributes(absolute, context, attributeReader), attributeReader);
   }
 
   /** Returns the expected byte length recorded during planning. */
@@ -135,20 +135,23 @@ public final class SourceFile {
    * Revalidates the plan, consumes it synchronously, and verifies consistency before closing. The
    * reader must not retain or close the borrowed input. The denial lasts through final checking.
    *
+   * @param reader synchronous consumption step borrowing one source handle
+   * @param context the entry's PROCESSING location, at its source (ADR-0006)
    * @throws ArchiveException on changed input, source I/O, or owned-handle cleanup failure; raw
    *     consumption I/O failures remain the original cause of a structured SOURCE failure
    */
-  public <T> T consume(Reader<T> reader) throws IOException {
+  public <T> T consume(Reader<T> reader, IoContext context) throws IOException {
     Objects.requireNonNull(reader, "reader");
-    revalidate();
-    try (ArchiveInput input = ArchiveInput.openSource(path)) {
+    Objects.requireNonNull(context, "context");
+    revalidate(context);
+    try (ArchiveInput input = ArchiveInput.openSource(context)) {
       // Rechecking under the denial closes the metadata-check/open race without following links.
-      revalidate();
+      revalidate(context);
       if (input.size() != size) {
         throw context.roleFailure("source.changed", null);
       }
       T result = reader.read(input);
-      revalidate();
+      revalidate(context);
       return result;
     } catch (ArchiveException cause) {
       String identifier = cause.primaryFailure().diagnosticIdentifier().orElse("");
@@ -169,7 +172,7 @@ public final class SourceFile {
   }
 
   /** Rejects replacement, size changes, or modified content before admitting the next phase. */
-  private void revalidate() throws IOException {
+  private void revalidate(IoContext context) throws IOException {
     BasicFileAttributes current = attributes(path, context, attributeReader);
     if (!fileKey.equals(current.fileKey())
         || size != current.size()
@@ -182,10 +185,10 @@ public final class SourceFile {
    * Obtains no-follow classification and a stable identity, preserving provider detail as cause.
    */
   private static BasicFileAttributes attributes(
-      Path path, IoContext context, AttributeReader attributeReader) throws IOException {
+      Path path, IoContext context, AttributeLookup attributeReader) throws IOException {
     BasicFileAttributes attributes;
     try {
-      attributes = attributeReader.read(path);
+      attributes = attributeReader.read(path, context);
     } catch (UnsupportedOperationException cause) {
       throw context.failure(FailureKind.CAPABILITY, "source.identity-unavailable", cause);
     } catch (SecurityException cause) {
@@ -215,5 +218,12 @@ public final class SourceFile {
   interface AttributeReader {
     /** Returns detached identity and metadata without following the final path component. */
     BasicFileAttributes read(Path path) throws IOException;
+  }
+
+  /** Internal no-follow attribute lookup carrying the caller's structuring context. */
+  @FunctionalInterface
+  private interface AttributeLookup {
+    /** Returns detached identity and metadata without following the final path component. */
+    BasicFileAttributes read(Path path, IoContext context) throws IOException;
   }
 }
