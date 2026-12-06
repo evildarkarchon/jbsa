@@ -119,6 +119,7 @@ final class PayloadWindows {
       /** Reads at most the remaining range at its absolute position. */
       @Override
       public int read(ByteBuffer bytes) throws IOException {
+        if (!bytes.hasRemaining()) return 0;
         if (position == size) return -1;
         int count = (int) Math.min(bytes.remaining(), size - position);
         ByteBuffer window = bytes.slice();

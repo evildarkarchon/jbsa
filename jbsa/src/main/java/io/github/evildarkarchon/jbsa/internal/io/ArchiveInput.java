@@ -60,9 +60,12 @@ public final class ArchiveInput implements AutoCloseable {
 
   /**
    * Opens a revalidated pack source without following a last-moment final-component indirection.
+   *
+   * @param location the path to open, with the role, operation, phase, and ordinal its failures
+   *     report
    */
-  public static ArchiveInput openSource(Path path) throws IOException {
-    return open(path, IoContext.source(path, Operation.PACK), true);
+  public static ArchiveInput openSource(IoContext location) throws IOException {
+    return open(location.path().orElseThrow(), location, true);
   }
 
   /**

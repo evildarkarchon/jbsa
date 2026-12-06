@@ -12,9 +12,10 @@ import java.util.function.LongConsumer;
  * Synchronous, operation-owned staging and atomic publication beneath the archive format writers.
  * Writers borrow one bounded positional output at a time and must not retain it after returning.
  *
- * <p>Publication exposes three operations: {@link #publish} runs a sealed {@link Plan}, {@link
- * #preflightArchiveTargets} checks a known archive-part target set before any source is read, and
- * {@link #splitPath} is the split-name rule. The plan's type selects the strategy (ADR-0005).
+ * <p>Publication exposes four operations: {@link #publish} runs a sealed {@link Plan}, {@link
+ * #preflightArchiveTargets} checks a known archive-part target set before any source is read,
+ * {@link #splitPath} is the split-name rule, and {@link #isArchivePart} recognizes its inverse
+ * sibling set. The plan's type selects the strategy (ADR-0005).
  */
 public final class PublicationTransaction {
   private PublicationTransaction() {}
@@ -1186,6 +1187,32 @@ public final class PublicationTransaction {
     int dot = name.lastIndexOf('.');
     if (dot < 0) dot = name.length();
     return destination.resolveSibling(name.substring(0, dot) + number + name.substring(dot));
+  }
+
+  /**
+   * Recognizes the requested destination and every numbered Archive Part sibling ({@code number >=
+   * 2}, no leading zeroes) in the same normalized parent directory, matching case-insensitively
+   * under {@link Locale#ROOT}. This is the inverse of {@link #splitPath}.
+   */
+  public static boolean isArchivePart(Path candidate, Path destination) {
+    Path absolute = Objects.requireNonNull(candidate, "candidate").toAbsolutePath().normalize();
+    Path target = Objects.requireNonNull(destination, "destination").toAbsolutePath().normalize();
+    if (!Objects.equals(absolute.getParent(), target.getParent())) return false;
+    if (absolute.getFileName() == null || target.getFileName() == null) return false;
+    String actual = absolute.getFileName().toString().toLowerCase(Locale.ROOT);
+    String requested = target.getFileName().toString().toLowerCase(Locale.ROOT);
+    if (actual.equals(requested)) return true;
+    int dot = requested.lastIndexOf('.');
+    if (dot < 0) dot = requested.length();
+    String prefix = requested.substring(0, dot);
+    String suffix = requested.substring(dot);
+    if (!actual.startsWith(prefix) || !actual.endsWith(suffix)) return false;
+    int end = actual.length() - suffix.length();
+    if (end <= prefix.length()) return false;
+    String number = actual.substring(prefix.length(), end);
+    return number.charAt(0) != '0'
+        && number.chars().allMatch(c -> c >= '0' && c <= '9')
+        && (number.length() > 1 || number.charAt(0) >= '2');
   }
 
   /**

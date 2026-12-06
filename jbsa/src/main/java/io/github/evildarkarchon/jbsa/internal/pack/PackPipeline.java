@@ -113,8 +113,7 @@ public final class PackPipeline {
       throws ArchiveException {
     Set<NormalizedNameIdentity> unmatched =
         new HashSet<>(request.options().entryCompression().keySet());
-    for (PackSources.Entry source : sources)
-      unmatched.remove(new NormalizedNameIdentity(source.identity()));
+    for (PackSources.Entry source : sources) unmatched.remove(source.identity());
     if (!unmatched.isEmpty())
       throw context.failure(FailureKind.POLICY, "pack.unmatched-entry-compression", null);
   }

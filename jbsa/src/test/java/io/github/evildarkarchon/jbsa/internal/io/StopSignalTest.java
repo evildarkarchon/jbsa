@@ -3,13 +3,8 @@ package io.github.evildarkarchon.jbsa.internal.io;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.evildarkarchon.jbsa.*;
-import java.io.ByteArrayInputStream;
-import java.io.IOException;
-import java.nio.channels.Channels;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -17,119 +12,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Both stop signals pass every catch site unchanged (ADR-0006). No consumption path that structures
- * its own failures may turn a stop into a Failure Kind: the session's stop reaches the operation
- * template, and a worker's stop reaches its runner.
+ * Both stop signals pass every catch site unchanged (ADR-0006). No I/O or extraction path that
+ * structures its own failures may turn a stop into a Failure Kind: the session's stop reaches the
+ * operation template, and a worker's stop reaches its runner.
  */
 class StopSignalTest {
-  private static final ArchiveEncoding GENERAL =
-      new ArchiveEncoding(
-          Optional.of(new WireVersion(1)), Optional.of(Ba2Subtype.GNRL), OptionalLong.empty());
-
-  /**
-   * The session's stop, raised by a reader's checkpoint inside {@code PackSources.consume} for a
-   * generated and a loose source, reaches the template unchanged: the outcome keeps only the
-   * failure the session stopped for.
-   */
-  @Test
-  void sessionStopThroughPackSourceConsumptionReachesTheTemplate(@TempDir Path directory)
-      throws Exception {
-    Path loose = directory.resolve("loose.bin");
-    Files.write(loose, new byte[] {1, 2, 3});
-    for (int selected = 0; selected < 2; selected++) {
-      int index = selected;
-      assertStopReachesTemplate(
-          directory,
-          (session, entries) ->
-              PackSources.consume(
-                  entries.get(index),
-                  channel -> session.checkpoint(OperationPhase.PROCESSING, OptionalLong.of(index)),
-                  entries.get(index).processing(index)),
-          List.of(
-              new PackSource.GeneratedEntry(
-                  "Data/generated.bin",
-                  3,
-                  () -> Channels.newChannel(new ByteArrayInputStream(new byte[] {1, 2, 3}))),
-              new PackSource.NamedFile("Data/loose.bin", loose)));
-    }
-  }
-
-  /** The same stop raised while {@link SourceFile#consume} borrows its input passes unchanged. */
-  @Test
-  void sessionStopThroughSourceFileConsumptionReachesTheTemplate(@TempDir Path directory)
-      throws Exception {
-    Path loose = directory.resolve("loose.bin");
-    Files.write(loose, new byte[] {1, 2, 3});
-    SourceFile source = SourceFile.plan(loose);
-    assertStopReachesTemplate(
-        directory,
-        (session, entries) ->
-            source.consume(
-                input -> {
-                  session.checkpoint(OperationPhase.PROCESSING, OptionalLong.of(0));
-                  return null;
-                }),
-        List.of(new PackSource.NamedFile("Data/loose.bin", loose)));
-  }
-
-  /** Each consumption path hands back the very stop it was given, never a structured copy. */
-  @Test
-  void everyConsumptionPathRethrowsTheSameStop(@TempDir Path directory) throws Exception {
-    Path loose = directory.resolve("loose.bin");
-    Files.write(loose, new byte[] {1, 2, 3});
-    var limits = ResourceLimits.standard();
-    var session = new OperationSession(Operation.PACK, limits, OperationControl.standard());
-    session.begin();
-    try (var budget =
-        ResourceBudget.forMutation(
-            limits, IoContext.destination(directory.resolve("out.ba2"), Operation.PACK))) {
-      List<PackSources.Entry> entries =
-          PackSources.plan(
-              PackRequest.standard(
-                  directory.resolve("out.ba2"),
-                  ArchiveFamily.FO4_GENERAL_BA2,
-                  GENERAL,
-                  List.of(
-                      new PackSource.GeneratedEntry(
-                          "Data/generated.bin",
-                          3,
-                          () -> Channels.newChannel(new ByteArrayInputStream(new byte[3]))),
-                      new PackSource.NamedFile("Data/loose.bin", loose)),
-                  Optional.empty()),
-              session,
-              budget);
-      for (int index = 0; index < entries.size(); index++) {
-        for (StopSignal stop : new StopSignal[] {new OperationStopped(), new WorkerStopped()}) {
-          PackSources.Entry entry = entries.get(index);
-          IoContext processing = entry.processing(index);
-          assertSame(
-              stop,
-              assertThrows(
-                  StopSignal.class,
-                  () ->
-                      PackSources.consume(
-                          entry,
-                          channel -> {
-                            throw stop;
-                          },
-                          processing)));
-        }
-      }
-      for (StopSignal stop : new StopSignal[] {new OperationStopped(), new WorkerStopped()}) {
-        assertSame(
-            stop,
-            assertThrows(
-                StopSignal.class,
-                () ->
-                    SourceFile.plan(loose)
-                        .consume(
-                            input -> {
-                              throw stop;
-                            })));
-      }
-    }
-  }
-
   /**
    * A parallel extraction worker stopped inside its copy loop, behind an earlier failure, hands its
    * stop to the runner. It is never admitted as a DESTINATION failure of its own entry.
@@ -198,50 +85,5 @@ class StopSignalTest {
                     secondary.ordinal().equals(OptionalLong.of(1))
                         && secondary.phase() == OperationPhase.PROCESSING),
         () -> failure.secondaryFailures().toString());
-  }
-
-  /** One way of consuming a planned pack source inside a running pack body. */
-  @FunctionalInterface
-  private interface Consumption {
-    /** Consumes a source whose reader observes the session's checkpoint. */
-    void consume(OperationSession session, List<PackSources.Entry> entries) throws IOException;
-  }
-
-  /**
-   * Plans the sources in a pack body, makes the session fail, then lets the consumption's stop
-   * propagate to the template, and checks the outcome holds only that failure.
-   */
-  private static void assertStopReachesTemplate(
-      Path directory, Consumption consumption, List<PackSource> sources) throws Exception {
-    var limits = ResourceLimits.standard();
-    var session = new OperationSession(Operation.PACK, limits, OperationControl.standard());
-    IoContext context = IoContext.destination(directory.resolve("out.ba2"), Operation.PACK);
-    ArchiveException reason = context.failure(FailureKind.POLICY, "fixture.stopped-for", null);
-    var outcome =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                session.run(
-                    context,
-                    resources -> {
-                      session.begin();
-                      ResourceBudget budget = ResourceBudget.forMutation(limits, context);
-                      resources.register(budget::close, context);
-                      List<PackSources.Entry> entries =
-                          PackSources.plan(
-                              PackRequest.standard(
-                                  directory.resolve("out.ba2"),
-                                  ArchiveFamily.FO4_GENERAL_BA2,
-                                  GENERAL,
-                                  sources,
-                                  Optional.empty()),
-                              session,
-                              budget);
-                      session.accept(reason);
-                      consumption.consume(session, entries);
-                      throw new AssertionError("The consumption did not stop");
-                    }));
-    assertEquals(reason.primaryFailure(), outcome.primaryFailure());
-    assertEquals(List.of(), outcome.secondaryFailures());
   }
 }

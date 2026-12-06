@@ -421,9 +421,63 @@ class Ba2PackTest {
         FlagSelection.AUTOMATIC);
   }
 
+  /**
+   * Repacking General BA2 sources charges the exact wire metadata bytes across both Fallout 4 v1
+   * (24-byte header) and Starfield v3 (36-byte header) layouts.
+   */
+  @Test
+  void repackChargesGeneralSourceMetadataAtExactLimit() throws Exception {
+    byte[] payload = "ba2-limit".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    // FO4 v1: 24 header + 36 record + (2+10) filename = 72 per archive -> 144 total.
+    Path fo4Source = temporary.resolve("fo4-source.ba2");
+    BethesdaArchives.standard()
+        .pack(
+            request(
+                fo4Source,
+                options(PackOptions.Compression.STORED, false, 0),
+                generated("data/a.bin", payload)),
+            OperationControl.standard());
+    PackTestSupport.assertRepackMetadataLimit(
+        PackTestSupport.withLimits(
+            request(
+                temporary.resolve("fo4-rejected.ba2"),
+                options(PackOptions.Compression.STORED, false, 0),
+                new PackSource.DetectedPath(fo4Source)),
+            PackTestSupport.metadataLimit(143)),
+        PackTestSupport.withLimits(
+            request(
+                temporary.resolve("fo4-accepted.ba2"),
+                options(PackOptions.Compression.STORED, false, 0),
+                new PackSource.DetectedPath(fo4Source)),
+            PackTestSupport.metadataLimit(144)));
+
+    // Starfield v3: 36 header + 36 record + (2+10) filename = 84 per archive -> 168 total.
+    Path sfSource = temporary.resolve("sf-source.ba2");
+    BethesdaArchives.standard()
+        .pack(
+            starfieldRequest(
+                sfSource,
+                options(PackOptions.Compression.LZ4_RAW, false, 0),
+                generated("data/a.bin", payload)),
+            OperationControl.standard());
+    PackTestSupport.assertRepackMetadataLimit(
+        PackTestSupport.withLimits(
+            starfieldRequest(
+                temporary.resolve("sf-rejected.ba2"),
+                options(PackOptions.Compression.LZ4_RAW, false, 0),
+                new PackSource.DetectedPath(sfSource)),
+            PackTestSupport.metadataLimit(167)),
+        PackTestSupport.withLimits(
+            starfieldRequest(
+                temporary.resolve("sf-accepted.ba2"),
+                options(PackOptions.Compression.LZ4_RAW, false, 0),
+                new PackSource.DetectedPath(sfSource)),
+            PackTestSupport.metadataLimit(168)));
+  }
+
   /** Builds the public canonical Fallout 4 General request. */
   private static PackRequest request(Path target, PackOptions options, PackSource... sources) {
-    var standard =
+    return PackTestSupport.withOptions(
         PackRequest.standard(
             target,
             ArchiveFamily.FO4_GENERAL_BA2,
@@ -432,26 +486,15 @@ class Ba2PackTest {
                 Optional.of(Ba2Subtype.GNRL),
                 OptionalLong.empty()),
             List.of(sources),
-            Optional.empty());
-    return new PackRequest(
-        standard.destination(),
-        standard.family(),
-        standard.encoding(),
-        standard.compatibilityProfile(),
-        standard.sources(),
-        standard.targetPolicy(),
-        standard.diagnosticPolicy(),
-        standard.resourceLimits(),
-        standard.workerSelection(),
-        options,
-        standard.ddsTarget());
+            Optional.empty()),
+        options);
   }
 
   /** Builds a public Starfield General request whose selectors agree with the selected codec. */
   private static PackRequest starfieldRequest(
       Path target, PackOptions options, PackSource... sources) {
     boolean raw = options.compression() == PackOptions.Compression.LZ4_RAW;
-    var standard =
+    return PackTestSupport.withOptions(
         PackRequest.standard(
             target,
             ArchiveFamily.STARFIELD_GENERAL_BA2,
@@ -460,19 +503,8 @@ class Ba2PackTest {
                 Optional.of(Ba2Subtype.GNRL),
                 raw ? OptionalLong.of(3) : OptionalLong.empty()),
             List.of(sources),
-            Optional.empty());
-    return new PackRequest(
-        standard.destination(),
-        standard.family(),
-        standard.encoding(),
-        standard.compatibilityProfile(),
-        standard.sources(),
-        standard.targetPolicy(),
-        standard.diagnosticPolicy(),
-        standard.resourceLimits(),
-        standard.workerSelection(),
-        options,
-        standard.ddsTarget());
+            Optional.empty()),
+        options);
   }
 
   /** Supplies a fresh channel with its declared exact source length. */

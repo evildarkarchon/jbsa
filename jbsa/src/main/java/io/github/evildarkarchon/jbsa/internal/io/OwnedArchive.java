@@ -28,6 +28,7 @@ public final class OwnedArchive implements OpenArchive {
   private final ResourceBudget budget;
   private final ArchiveInspection inspection;
   private final List<StoredEntry> entries;
+  private final long metadataBytes;
   private final Set<Content> children = Collections.newSetFromMap(new IdentityHashMap<>());
 
   /** The codecs this archive's cursors have admitted; guarded by {@link #lifetime}. */
@@ -42,13 +43,15 @@ public final class OwnedArchive implements OpenArchive {
       IoContext context,
       ResourceBudget budget,
       ArchiveInspection inspection,
-      List<StoredEntry> entries) {
+      List<StoredEntry> entries,
+      long metadataBytes) {
     this.input = input;
     this.limits = limits;
     this.context = context;
     this.budget = budget;
     this.inspection = inspection;
     this.entries = List.copyOf(entries);
+    this.metadataBytes = metadataBytes;
   }
 
   /** Internal format integration seam; loaders validate metadata without reading payloads. */
@@ -63,7 +66,7 @@ public final class OwnedArchive implements OpenArchive {
   }
 
   /** Opens exactly one input and closes it if eager index construction fails. */
-  public static OpenArchive load(
+  public static OwnedArchive load(
       Path path, ResourceLimits limits, Operation operation, IndexLoader loader)
       throws IOException {
     IoContext source = IoContext.source(path, operation);
@@ -76,21 +79,21 @@ public final class OwnedArchive implements OpenArchive {
    * @param location the archive's path, with the role every failure of this archive reports: a
    *     source, or a destination when the operation reads back its own staged output
    */
-  public static OpenArchive load(
+  public static OwnedArchive load(
       IoContext location, ResourceLimits limits, DiagnosticPolicy policy, IndexLoader loader)
       throws IOException {
     return load(ArchiveInput.open(location), limits, location, policy, loader);
   }
 
   /** Adopts an input for internal format integration and deterministic fault-injection tests. */
-  static OpenArchive load(
+  static OwnedArchive load(
       ArchiveInput input, ResourceLimits limits, IoContext context, IndexLoader loader)
       throws IOException {
     return load(input, limits, context, DiagnosticPolicy.standard(), loader);
   }
 
   /** Owns the same failure-safe lifetime with an explicitly selected diagnostic policy. */
-  private static OpenArchive load(
+  private static OwnedArchive load(
       ArchiveInput input,
       ResourceLimits limits,
       IoContext context,
@@ -102,7 +105,8 @@ public final class OwnedArchive implements OpenArchive {
       budget.reserve(0, 0, 1, 0);
       IndexSession session = new IndexSession(input, budget, context, limits, policy);
       ArchiveInspection inspection = session.complete(Objects.requireNonNull(loader.load(session)));
-      return new OwnedArchive(input, limits, context, budget, inspection, session.entries());
+      return new OwnedArchive(
+          input, limits, context, budget, inspection, session.entries(), budget.metadataBytes());
     } catch (IOException | RuntimeException | Error cause) {
       // The input closes before the failure is handed over, so even a rethrown stop releases it.
       IOException closing = null;
@@ -178,6 +182,14 @@ public final class OwnedArchive implements OpenArchive {
   @Override
   public long entryCount() {
     return entries.size();
+  }
+
+  /**
+   * Returns the exact wire metadata bytes billed by {@link IndexSession} while loading this index,
+   * including after the owned input has closed.
+   */
+  public long metadataBytes() {
+    return metadataBytes;
   }
 
   /**

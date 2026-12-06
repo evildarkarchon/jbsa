@@ -5,9 +5,9 @@ import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.dds.DdsEnvelope;
 import io.github.evildarkarchon.jbsa.internal.io.ArchiveNames;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import io.github.evildarkarchon.jbsa.internal.pack.Admitted;
 import io.github.evildarkarchon.jbsa.internal.pack.FamilyAdapter;
+import io.github.evildarkarchon.jbsa.internal.pack.PackSources;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.CharBuffer;
@@ -200,9 +200,7 @@ public final class Ba2Adapter implements FamilyAdapter<Ba2Adapter.Key> {
       Set<NormalizedNameIdentity> wireIdentities = new HashSet<>();
       for (PackSources.Entry source : sources) {
         PackOptions.Compression selected =
-            options
-                .entryCompression()
-                .getOrDefault(new NormalizedNameIdentity(source.identity()), options.compression());
+            options.entryCompression().getOrDefault(source.identity(), options.compression());
         boolean compressed =
             dds
                 || selected == PackOptions.Compression.ZLIB

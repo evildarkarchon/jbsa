@@ -5,8 +5,11 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.github.evildarkarchon.jbsa.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.Optional;
+import java.util.OptionalLong;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -44,5 +47,59 @@ final class ArchiveInputTest {
           assertThrows(ArchiveException.class, () -> input.readExact(-1, ByteBuffer.allocate(0)))
               .kind());
     }
+  }
+
+  /**
+   * Opening a pack source reports the caller's PROCESSING phase and entry ordinal on both failure
+   * and diagnostic location directly, without relying on post-hoc phase rewriting.
+   */
+  @Test
+  void openSourceStructuresFailuresAtCallersProcessingContext() {
+    Path missing = directory.resolve("missing.bin").toAbsolutePath().normalize();
+    IoContext processing =
+        IoContext.source(missing, Operation.PACK).at(OperationPhase.PROCESSING, OptionalLong.of(4));
+    ArchiveException failure =
+        assertThrows(ArchiveException.class, () -> ArchiveInput.openSource(processing));
+    assertEquals(FailureKind.SOURCE, failure.kind());
+    assertEquals(OperationPhase.PROCESSING, failure.primaryFailure().phase());
+    assertEquals(OptionalLong.of(4), failure.primaryFailure().ordinal());
+    DiagnosticLocation location = failure.primaryFailure().location().orElseThrow();
+    assertEquals(Optional.of(missing), location.archive());
+    assertEquals(Optional.empty(), location.artifact());
+    assertEquals(OptionalLong.of(4), location.entryOrdinal());
+    Diagnostic diagnostic = failure.diagnostics().getFirst();
+    assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
+    assertEquals(OptionalLong.of(4), diagnostic.location().entryOrdinal());
+  }
+
+  /**
+   * Reopening a repacked archive at a PROCESSING context reports PROCESSING and the entry ordinal
+   * on both failure and diagnostic location directly.
+   */
+  @Test
+  void archiveReadersOpenAtProcessingContextStructuresFailuresDirectly() throws Exception {
+    Path unrecognized = directory.resolve("unrecognized.bin").toAbsolutePath().normalize();
+    Files.write(unrecognized, new byte[] {1, 2, 3, 4});
+    IoContext processing =
+        IoContext.source(unrecognized, Operation.PACK)
+            .at(OperationPhase.PROCESSING, OptionalLong.of(6));
+    ArchiveException failure =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                ArchiveReaders.open(
+                    processing, OpenOptions.standard(), DiagnosticPolicy.standard()));
+    assertEquals(FailureKind.FORMAT, failure.kind());
+    assertEquals(
+        Optional.of("archive.unrecognized"), failure.primaryFailure().diagnosticIdentifier());
+    assertEquals(OperationPhase.PROCESSING, failure.primaryFailure().phase());
+    assertEquals(OptionalLong.of(6), failure.primaryFailure().ordinal());
+    DiagnosticLocation location = failure.primaryFailure().location().orElseThrow();
+    assertEquals(Optional.of(unrecognized), location.archive());
+    assertEquals(Optional.empty(), location.artifact());
+    assertEquals(OptionalLong.of(6), location.entryOrdinal());
+    Diagnostic diagnostic = failure.diagnostics().getFirst();
+    assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
+    assertEquals(OptionalLong.of(6), diagnostic.location().entryOrdinal());
   }
 }

@@ -5,9 +5,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import io.github.evildarkarchon.jbsa.internal.pack.Admitted;
 import io.github.evildarkarchon.jbsa.internal.pack.PackPipeline;
+import io.github.evildarkarchon.jbsa.internal.pack.PackSources;
 import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -359,7 +359,7 @@ class BsaAdapterTest {
   private static Map<String, Admitted.Planned<BsaAdapter.WireName>> byName(
       List<Admitted.Planned<BsaAdapter.WireName>> planned) {
     var byName = new HashMap<String, Admitted.Planned<BsaAdapter.WireName>>();
-    for (var entry : planned) byName.put(entry.source().identity(), entry);
+    for (var entry : planned) byName.put(entry.source().identity().value(), entry);
     return byName;
   }
 
@@ -435,13 +435,8 @@ class BsaAdapterTest {
   private static PackSources.Entry entry(String identity, long size) {
     return new PackSources.Entry(
         identity,
-        identity,
-        identity.getBytes(StandardCharsets.US_ASCII),
-        0,
+        new NormalizedNameIdentity(identity),
         size,
-        (reader, processing) -> {
-          throw new AssertionError("Adapters must not read payloads");
-        },
         IoContext.generated(identity, Operation.PACK));
   }
 

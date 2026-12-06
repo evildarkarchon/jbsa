@@ -3,7 +3,6 @@ package io.github.evildarkarchon.jbsa.internal.pack;
 import io.github.evildarkarchon.jbsa.ArchiveException;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.util.List;

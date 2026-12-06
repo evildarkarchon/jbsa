@@ -502,28 +502,43 @@ class BsaPackTest {
     assertArrayEquals(new byte[] {1, 2, 3}, Arrays.copyOfRange(wire.array(), 82, 85));
   }
 
+  /** Repacking a 0x67 BSA charges the exact source and destination metadata bytes. */
+  @Test
+  void repackChargesSourceMetadataAtExactLimit() throws Exception {
+    Path source = temporary.resolve("source-limit.bsa");
+    BethesdaArchives.standard()
+        .pack(
+            request(source, PackOptions.standard(), generated("meshes/a.nif", new byte[] {7})),
+            OperationControl.standard());
+    // 36 header + 16 folder + (1+7) folder name + 16 file + 6 basename = 82 per archive.
+    long totalMetadata = 164;
+
+    PackTestSupport.assertRepackMetadataLimit(
+        PackTestSupport.withLimits(
+            request(
+                temporary.resolve("rejected-limit.bsa"),
+                PackOptions.standard(),
+                new PackSource.DetectedPath(source)),
+            PackTestSupport.metadataLimit(totalMetadata - 1)),
+        PackTestSupport.withLimits(
+            request(
+                temporary.resolve("accepted-limit.bsa"),
+                PackOptions.standard(),
+                new PackSource.DetectedPath(source)),
+            PackTestSupport.metadataLimit(totalMetadata)));
+  }
+
   /** Builds a canonical 0x67 request through the public request model. */
   private static PackRequest request(Path target, PackOptions options, PackSource... sources) {
-    var standard =
+    return PackTestSupport.withOptions(
         PackRequest.standard(
             target,
             ArchiveFamily.TES4_BSA,
             new ArchiveEncoding(
                 Optional.of(new WireVersion(0x67)), Optional.empty(), OptionalLong.empty()),
             List.of(sources),
-            Optional.empty());
-    return new PackRequest(
-        standard.destination(),
-        standard.family(),
-        standard.encoding(),
-        standard.compatibilityProfile(),
-        standard.sources(),
-        standard.targetPolicy(),
-        standard.diagnosticPolicy(),
-        standard.resourceLimits(),
-        standard.workerSelection(),
-        options,
-        standard.ddsTarget());
+            Optional.empty()),
+        options);
   }
 
   /** Supplies a fresh bounded payload for each source consumption. */

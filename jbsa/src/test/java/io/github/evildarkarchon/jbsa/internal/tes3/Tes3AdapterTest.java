@@ -5,8 +5,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import io.github.evildarkarchon.jbsa.internal.pack.Admitted;
+import io.github.evildarkarchon.jbsa.internal.pack.PackSources;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -21,27 +21,45 @@ class Tes3AdapterTest {
   private static final Path TARGET = Path.of("unused.bsa").toAbsolutePath();
   private static final IoContext CONTEXT = IoContext.destination(TARGET, Operation.PACK);
 
-  /** Hash order is the low word, then the high word, then canonical name bytes unsigned. */
+  /**
+   * Hash order is the low word, then the high word (both unsigned), then canonical ASCII name
+   * bytes; the adapter encodes each canonical identity as US-ASCII and computes its real TES3 hash.
+   */
   @Test
   void plansStoredEntriesInHashThenUnsignedNameOrder() throws Exception {
     var admitted = admitted(PackOptions.standard());
     List<Admitted.Planned<Tes3Adapter.WireName>> planned =
         admitted.plan(
             List.of(
-                entry("high-low", 0x0000_0002_0000_0001L, 1),
-                entry("low", 0x0000_0009_0000_0000L, 1),
-                entry("tie-\u0080", 0x0000_0001_0000_0001L, 1),
-                entry("tie-a", 0x0000_0001_0000_0001L, 1)),
+                entry("baaaa@@@@@", 1),
+                entry("bc", 1),
+                entry("A", "a", 1),
+                entry("aaaab@@@@@", 1),
+                entry("d", 1),
+                entry("b", 1)),
             CONTEXT);
-    // "tie-a" precedes "tie-\u0080" because 0x61 < 0x80 unsigned, though (byte) 0x80 is negative.
+    // Low word precedes high word ("a" has low=0, high=0x80000030; "bc" has low=0x62,
+    // high=0x6000000c); unsigned high orders "d" (0x40000006) before "b" (0x80000018) and "a"
+    // (0x80000030); "aaaab@@@@@" and "baaaa@@@@@" share the same TES3 hash (0x4040400061616103L)
+    // and break ties on canonical ASCII bytes.
     assertEquals(
-        List.of("low", "tie-a", "tie-\u0080", "high-low"),
+        List.of("d", "b", "A", "bc", "aaaab@@@@@", "baaaa@@@@@"),
         planned.stream().map(entry -> entry.source().displayName()).toList());
+    assertEquals(
+        List.of(
+            0x4000_0006_0000_0000L,
+            0x8000_0018_0000_0000L,
+            0x8000_0030_0000_0000L,
+            0x6000_000c_0000_0062L,
+            0x4040_4000_6161_6103L,
+            0x4040_4000_6161_6103L),
+        planned.stream().map(entry -> entry.key().hash()).toList());
     for (var entry : planned) {
       assertEquals(PayloadCodec.STORED, entry.codec());
       assertEquals(0, entry.frame().length);
-      assertSame(entry.source().name(), entry.key().bytes());
-      assertEquals(entry.source().hash(), entry.key().hash());
+      assertArrayEquals(
+          entry.source().identity().value().getBytes(StandardCharsets.US_ASCII),
+          entry.key().bytes());
     }
   }
 
@@ -54,7 +72,7 @@ class Tes3AdapterTest {
     var admitted = admitted(PackOptions.standard());
     assertEquals(new Admitted.Emission.Streamed<>(), admitted.emission());
     assertEquals(200, admitted.splitCost().fixed());
-    var key = admitted.plan(List.of(entry("abc", 1, 1)), CONTEXT).getFirst().key();
+    var key = admitted.plan(List.of(entry("abc", 1)), CONTEXT).getFirst().key();
     assertEquals(3, admitted.splitCost().nameCost().applyAsLong(key));
   }
 
@@ -65,8 +83,23 @@ class Tes3AdapterTest {
     var failure =
         assertThrows(
             ArchiveException.class,
-            () -> admitted.plan(List.of(entry("a", 1, 0x1_0000_0000L)), CONTEXT));
+            () -> admitted.plan(List.of(entry("a", 0x1_0000_0000L)), CONTEXT));
     assertEquals(Optional.of("tes3.wire-limit"), failure.primaryFailure().diagnosticIdentifier());
+    assertEquals(FailureKind.POLICY, failure.kind());
+  }
+
+  /**
+   * TES3 wire names are strictly US-ASCII; a non-ASCII identity fails closed rather than silently
+   * substituting replacement bytes.
+   */
+  @Test
+  void planRejectsNonAsciiIdentity() throws Exception {
+    var admitted = admitted(PackOptions.standard());
+    var failure =
+        assertThrows(
+            ArchiveException.class, () -> admitted.plan(List.of(entry("caf\u00e9", 1)), CONTEXT));
+    assertEquals(
+        Optional.of("pack.invalid-encode-name"), failure.primaryFailure().diagnosticIdentifier());
     assertEquals(FailureKind.POLICY, failure.kind());
   }
 
@@ -76,7 +109,7 @@ class Tes3AdapterTest {
   @Test
   void layoutPlacesPayloadsAfterTheCompleteMetadata() throws Exception {
     var admitted = admitted(PackOptions.standard());
-    var part = admitted.plan(List.of(entry("a", 7, 3), entry("bc", 8, 5)), CONTEXT);
+    var part = admitted.plan(List.of(entry("a", 3), entry("bc", 5)), CONTEXT);
     var layout = admitted.layout(part, CONTEXT);
     assertEquals(12 + 2 * 20 + 2 + 3, layout.payloadStart());
     assertEquals(layout.payloadStart(), layout.metadataBytes());
@@ -86,9 +119,11 @@ class Tes3AdapterTest {
   @Test
   void layoutRejectsPayloadOffsetsBeyondU32() throws Exception {
     var admitted = admitted(PackOptions.standard());
-    var fits = List.of(entry("a", 1, 0xffff_ffffL), entry("b", 2, 1));
+    var fits = List.of(entry("a", 0xffff_ffffL), entry("ab", 1));
     admitted.layout(admitted.plan(fits, CONTEXT), CONTEXT);
-    var overflow = List.of(entry("a", 1, 0xffff_ffffL), entry("b", 2, 1), entry("c", 3, 0));
+    // Real TES3 hash order is "a" (low 0) -> "ab" (low 0x61) -> "bc" (low 0x62), so "bc" starts
+    // at 0x1_0000_0000L.
+    var overflow = List.of(entry("a", 0xffff_ffffL), entry("ab", 1), entry("bc", 0));
     var failure =
         assertThrows(
             ArchiveException.class,
@@ -100,7 +135,7 @@ class Tes3AdapterTest {
   @Test
   void tablesPatchEveryRecordAfterPlacement() throws Exception {
     var admitted = admitted(PackOptions.standard());
-    var part = admitted.plan(List.of(entry("a", 0x11L, 3), entry("bc", 0x22L, 3)), CONTEXT);
+    var part = admitted.plan(List.of(entry("a", 3), entry("bc", 3)), CONTEXT);
     var layout = admitted.layout(part, CONTEXT);
     long start = layout.payloadStart();
     var placed =
@@ -118,7 +153,11 @@ class Tes3AdapterTest {
     assertArrayEquals(words(0, 2), patches.get(2).bytes());
     assertArrayEquals("a\0bc\0".getBytes(StandardCharsets.US_ASCII), patches.get(3).bytes());
     assertArrayEquals(
-        ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putLong(0x11).putLong(0x22).array(),
+        ByteBuffer.allocate(16)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(0x8000_0030_0000_0000L)
+            .putLong(0x6000_000c_0000_0062L)
+            .array(),
         patches.get(4).bytes());
     // The patches tile the metadata exactly, ending at the payload start.
     var last = patches.getLast();
@@ -194,18 +233,18 @@ class Tes3AdapterTest {
         entryCompression);
   }
 
-  /** A planned source with an explicit hash; its payload is never consumed by pure methods. */
-  private static PackSources.Entry entry(String name, long hash, long size) {
+  /** A planned source whose payload pure adapter methods never consume. */
+  private static PackSources.Entry entry(String name, long size) {
+    return entry(name, name, size);
+  }
+
+  /** A planned source with distinct display and canonical names; pure methods never read it. */
+  private static PackSources.Entry entry(String displayName, String identity, long size) {
     return new PackSources.Entry(
-        name,
-        name,
-        name.getBytes(StandardCharsets.ISO_8859_1),
-        hash,
+        displayName,
+        new NormalizedNameIdentity(identity),
         size,
-        (reader, processing) -> {
-          throw new AssertionError("Adapters must not read payloads");
-        },
-        IoContext.generated(name, Operation.PACK));
+        IoContext.generated(displayName, Operation.PACK));
   }
 
   /** Serializes little-endian u32 words. */

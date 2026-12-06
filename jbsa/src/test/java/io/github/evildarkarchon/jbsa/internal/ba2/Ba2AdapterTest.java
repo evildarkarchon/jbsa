@@ -6,8 +6,8 @@ import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.dds.DdsEnvelope;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import io.github.evildarkarchon.jbsa.internal.pack.Admitted;
+import io.github.evildarkarchon.jbsa.internal.pack.PackSources;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -519,16 +519,10 @@ class Ba2AdapterTest {
 
   /** A planned source whose payload pure adapter methods never consume. */
   private static PackSources.Entry entry(String display, long size) {
-    String identity = display.replace('/', '\\').toLowerCase(Locale.ROOT);
     return new PackSources.Entry(
         display,
-        identity,
-        identity.getBytes(StandardCharsets.US_ASCII),
-        0,
+        new NormalizedNameIdentity(display.replace('/', '\\').toLowerCase(Locale.ROOT)),
         size,
-        (reader, processing) -> {
-          throw new AssertionError("Adapters must not read payloads");
-        },
         IoContext.generated(display, Operation.PACK));
   }
 

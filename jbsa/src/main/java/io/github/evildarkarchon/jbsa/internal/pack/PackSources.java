@@ -1,15 +1,10 @@
-package io.github.evildarkarchon.jbsa.internal.io;
+package io.github.evildarkarchon.jbsa.internal.pack;
 
 import io.github.evildarkarchon.jbsa.*;
-import io.github.evildarkarchon.jbsa.internal.ba2.Ba2Layout;
-import io.github.evildarkarchon.jbsa.internal.tes3.Tes3Names;
+import io.github.evildarkarchon.jbsa.internal.io.*;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
 import java.nio.channels.ReadableByteChannel;
-import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
@@ -19,64 +14,30 @@ public final class PackSources {
   private PackSources() {}
 
   /**
-   * Attributes lazy source revalidation and read failures to their final logical processing slot.
+   * Consumes one planned source at its logical processing slot, structuring raw consumption I/O
+   * faults while passing structured failures and stop signals through unchanged.
    *
    * @param context the entry's PROCESSING location, at its source (ADR-0006)
    */
-  public static void consume(Entry entry, Reader reader, IoContext context) throws IOException {
+  static void consume(Entry entry, Reader reader, IoContext context) throws IOException {
+    if (entry.payload == null) throw new IllegalStateException("Entry carries no payload");
     try {
-      entry.payload().consume(reader, context);
-    } catch (ArchiveException failure) {
-      if (failure.primaryFailure().phase() != OperationPhase.PREFLIGHT) throw failure;
-      var diagnostics =
-          failure.diagnostics().stream()
-              .map(
-                  d ->
-                      new Diagnostic(
-                          d.identifier(),
-                          d.severity(),
-                          Operation.PACK,
-                          OperationPhase.PROCESSING,
-                          d.location(),
-                          d.values(),
-                          d.explanation()))
-              .toList();
-      Failure previous = failure.primaryFailure();
-      Failure primary =
-          new Failure(
-              previous.kind(),
-              OperationPhase.PROCESSING,
-              context.ordinal(),
-              previous.diagnosticIdentifier(),
-              previous.location(),
-              previous.cause());
-      throw new ArchiveException(
-          failure.getMessage(),
-          primary,
-          diagnostics,
-          failure.artifacts(),
-          failure.assessment(),
-          failure.secondaryFailures());
+      entry.payload.consume(reader, context);
     } catch (IOException failure) {
-      // A reader's checkpoint stop comes back unchanged from the entry.
+      // A reader's checkpoint stop or an already structured failure comes back unchanged from the
+      // entry.
       throw context.structure(failure);
     }
-  }
-
-  /** Expands each supplied root independently and preserves later-source replacement semantics. */
-  public static List<Entry> plan(
-      PackRequest request, OperationSession operation, ResourceBudget budget) throws IOException {
-    return plan(request, operation, budget, StandardCharsets.US_ASCII);
   }
 
   /**
    * Plans names under a format-selected encoding while retaining Unicode overlay identity. The
    * format writer must still validate encoded-byte qualification and wire-name aliases.
    */
-  public static List<Entry> plan(
+  static List<Entry> plan(
       PackRequest request, OperationSession operation, ResourceBudget budget, Charset encoding)
       throws IOException {
-    Map<String, Entry> overlay = new LinkedHashMap<>();
+    Map<NormalizedNameIdentity, Entry> overlay = new LinkedHashMap<>();
     for (PackSource source : request.sources()) {
       operation.checkpoint(OperationPhase.PREFLIGHT, OptionalLong.empty());
       if (source instanceof PackSource.GeneratedEntry generated) {
@@ -111,7 +72,9 @@ public final class PackSources {
             // A raw tree-walk fault, such as an unreadable directory, is SOURCE at the walked root.
             throw context.structure(failure);
           }
-          discovered.sort(Comparator.comparing(Entry::identity).thenComparing(Entry::displayName));
+          discovered.sort(
+              Comparator.comparing((Entry entry) -> entry.identity().value())
+                  .thenComparing(Entry::displayName));
           for (Entry entry : discovered)
             if (included(entry.displayName, request.options())) overlay.put(entry.identity, entry);
         } else if (shape.regular()) {
@@ -125,7 +88,7 @@ public final class PackSources {
                 operation,
                 budget);
           } else {
-            try (OpenArchive archive =
+            try (OwnedArchive archive =
                 ArchiveReaders.open(
                     path,
                     new OpenOptions(
@@ -135,7 +98,7 @@ public final class PackSources {
               operation.assessment(archive.inspection().assessment());
               // Each closed source index releases its own memory, while parsed metadata remains
               // charged to this pack invocation even when all its entries are later overlaid.
-              budget.consumedMetadata(metadataExtent(archive.inspection()));
+              budget.consumedMetadata(archive.metadataBytes());
               for (long ordinal = 0; ordinal < archive.entryCount(); ordinal++) {
                 EntryMetadata metadata = archive.entry(ordinal).metadata();
                 if (metadata.normalizedNameIdentity().isEmpty())
@@ -150,19 +113,19 @@ public final class PackSources {
                                 ignored -> {
                                   try (OpenArchive reopened =
                                           ArchiveReaders.open(
-                                              path,
+                                              processing,
                                               new OpenOptions(
                                                   request.compatibilityProfile(),
                                                   request.resourceLimits(),
                                                   Optional.empty()),
-                                              Operation.PACK,
                                               request.diagnosticPolicy());
                                       EntryContent content =
                                           reopened.entry(selected).openContent()) {
                                     reader.read(content);
                                   }
                                   return null;
-                                }),
+                                },
+                                processing),
                         context,
                         encoding),
                     overlay,
@@ -209,7 +172,8 @@ public final class PackSources {
           @Override
           public FileVisitResult visitFile(Path file, BasicFileAttributes attributes)
               throws IOException {
-            if (outputPath(file, request.destination())) return FileVisitResult.CONTINUE;
+            if (PublicationTransaction.isArchivePart(file, request.destination()))
+              return FileVisitResult.CONTINUE;
             var current = shape(file);
             if (current != null && current.regular() && !current.indirection()) {
               Entry entry = loose(root.relativize(file).toString(), file, encoding);
@@ -221,54 +185,6 @@ public final class PackSources {
             return FileVisitResult.CONTINUE;
           }
         });
-  }
-
-  /** Counts parsed wire sections without charging payload bytes to a repack invocation. */
-  private static long metadataExtent(ArchiveInspection inspection) {
-    return switch (inspection.metadata()) {
-      case ArchiveMetadata.Tes3 value -> value.dataBaseOffset();
-      case ArchiveMetadata.VersionedBsa value ->
-          36
-              // SSE folder records include eight padding bytes absent from earlier versions.
-              + value.folderCount()
-                  * (value.encoding().wireVersion().orElseThrow().value() == 0x69 ? 24L : 16L)
-              + value.entryCount() * 16
-              + value.folderNamesLength()
-              + value.fileNamesLength()
-              + ((value.archiveFlags() & 1) != 0 ? value.folderCount() : 0)
-              + inspection.entries().stream()
-                  .mapToLong(
-                      entry ->
-                          entry.wireNames().containsKey("embedded")
-                              ? 1 + entry.wireNames().get("embedded").length()
-                              : 0)
-                  .sum()
-              + inspection.entries().stream()
-                      .filter(e -> ((EntryMetadata.VersionedBsa) e.facts()).compressed())
-                      .count()
-                  * 4;
-      case ArchiveMetadata.GeneralBa2 value ->
-          Ba2Layout.headerSize(value.encoding().wireVersion().orElseThrow().value())
-              + value.entryCount() * 36
-              + inspection.entries().stream()
-                  .mapToLong(
-                      entry ->
-                          entry.wireNames().containsKey("complete")
-                              ? 2 + entry.wireNames().get("complete").length()
-                              : 0)
-                  .sum();
-      case ArchiveMetadata.DdsBa2 value ->
-          Ba2Layout.headerSize(value.encoding().wireVersion().orElseThrow().value())
-              + inspection.entries().stream()
-                  .mapToLong(
-                      entry ->
-                          24
-                              + 24L * ((EntryMetadata.DdsBa2) entry.facts()).chunks().size()
-                              + (entry.wireNames().containsKey("complete")
-                                  ? 2 + entry.wireNames().get("complete").length()
-                                  : 0))
-                  .sum();
-    };
   }
 
   /**
@@ -319,29 +235,8 @@ public final class PackSources {
   /** Rejects explicit output aliases before source detection or archive expansion. */
   private static void rejectOutput(Path source, Path target, IoContext context)
       throws ArchiveException {
-    if (outputPath(source, target))
+    if (PublicationTransaction.isArchivePart(source, target))
       throw context.failure(FailureKind.POLICY, "source.output-overlap", null);
-  }
-
-  /** Recognizes the requested output and every numbered sibling using the shared filename rule. */
-  private static boolean outputPath(Path source, Path target) {
-    Path absolute = source.toAbsolutePath().normalize();
-    Path destination = target.toAbsolutePath().normalize();
-    if (!Objects.equals(absolute.getParent(), destination.getParent())) return false;
-    String actual = absolute.getFileName().toString().toLowerCase(Locale.ROOT);
-    String requested = destination.getFileName().toString().toLowerCase(Locale.ROOT);
-    if (actual.equals(requested)) return true;
-    int dot = requested.lastIndexOf('.');
-    if (dot < 0) dot = requested.length();
-    String prefix = requested.substring(0, dot);
-    String suffix = requested.substring(dot);
-    if (!actual.startsWith(prefix) || !actual.endsWith(suffix)) return false;
-    int end = actual.length() - suffix.length();
-    if (end <= prefix.length()) return false;
-    String number = actual.substring(prefix.length(), end);
-    return number.charAt(0) != '0'
-        && number.chars().allMatch(c -> c >= '0' && c <= '9')
-        && (number.length() > 1 || number.charAt(0) >= '2');
   }
 
   /**
@@ -370,46 +265,17 @@ public final class PackSources {
         (reader, processing) ->
             source.consume(
                 input -> {
-                  reader.read(
-                      new ReadableByteChannel() {
-                        private long position;
-
-                        /**
-                         * Advances within the one borrowed source without transferring
-                         * backing-handle ownership.
-                         */
-                        @Override
-                        public int read(ByteBuffer destination) throws IOException {
-                          if (!destination.hasRemaining()) return 0;
-                          if (position == input.size()) return -1;
-                          int count =
-                              (int) Math.min(destination.remaining(), input.size() - position);
-                          ByteBuffer window = destination.slice().limit(count);
-                          input.readExact(position, window);
-                          destination.position(destination.position() + count);
-                          position += count;
-                          return count;
-                        }
-
-                        @Override
-                        public boolean isOpen() {
-                          return true;
-                        }
-
-                        @Override
-                        public void close() {
-                          // SourceFile owns the borrowed backing handle through final identity
-                          // revalidation.
-                        }
-                      });
+                  reader.read(PayloadWindows.channel(input::readExact, 0, input.size()));
                   return null;
-                }),
+                },
+                processing),
         IoContext.source(path.toAbsolutePath().normalize(), Operation.PACK),
         encoding);
   }
 
   /**
-   * Strictly encodes an eligible Unicode name before it can participate in an overlay.
+   * Normalizes and admits an eligible Unicode name under the selected encoding before it can
+   * participate in an overlay.
    *
    * @param location the entry's source location, which also locates a name it cannot encode
    */
@@ -419,29 +285,13 @@ public final class PackSources {
     var identity = NormalizedNameIdentity.from(name, encoding);
     if (identity.isEmpty())
       throw location.failure(FailureKind.POLICY, "pack.invalid-encode-name", null);
-    byte[] bytes;
-    try {
-      ByteBuffer encoded =
-          encoding.newEncoder().encode(CharBuffer.wrap(identity.orElseThrow().value()));
-      bytes = new byte[encoded.remaining()];
-      encoded.get(bytes);
-    } catch (CharacterCodingException failure) {
-      throw location.failure(FailureKind.POLICY, "pack.invalid-encode-name", failure);
-    }
-    return new Entry(
-        name,
-        identity.orElseThrow().value(),
-        bytes,
-        Tes3Names.hash(bytes),
-        size,
-        payload,
-        location);
+    return new Entry(name, identity.orElseThrow(), size, payload, location);
   }
 
   /** Counts source candidates before filtering or replacement, then admits a matching entry. */
   private static void admit(
       Entry entry,
-      Map<String, Entry> overlay,
+      Map<NormalizedNameIdentity, Entry> overlay,
       PackRequest request,
       OperationSession operation,
       ResourceBudget budget)
@@ -450,11 +300,11 @@ public final class PackSources {
     if (included(entry.displayName, request.options())) overlay.put(entry.identity, entry);
   }
 
-  /** Reserves candidate objects and encoded metadata before growing the source plan. */
+  /** Reserves candidate objects and identity metadata before growing the source plan. */
   private static void account(Entry entry, OperationSession operation, ResourceBudget budget)
       throws IOException {
     operation.advance(ProgressMetric.ENTRIES, 1);
-    budget.reserve(512L + entry.name.length * 8L, 0, 0, 0);
+    budget.reserve(512L + entry.identity.value().length() * 8L, 0, 0, 0);
   }
 
   /** Applies union masks to the complete basename using locale-independent ASCII folding. */
@@ -491,34 +341,83 @@ public final class PackSources {
   }
 
   /**
-   * Detached, canonical input with a repeatable bounded consumption contract.
-   *
-   * @param location the Operation Source the entry is read from, in PREFLIGHT: a loose file or a
-   *     repacked archive at its path, or a generated source, which has no path and is located by
-   *     its name. {@link #processing} locates the entry's processing failures there (ADR-0006).
+   * Detached, canonical input with pure metadata exposed across the family-adapter seam and
+   * package-private repeatable consumption inside the pack pipeline.
    */
-  public record Entry(
-      String displayName,
-      String identity,
-      byte[] name,
-      long hash,
-      long size,
-      Payload payload,
-      IoContext location) {
-    /** Requires the source location every processing failure of the entry reports. */
-    public Entry {
-      java.util.Objects.requireNonNull(location, "location");
+  public static final class Entry {
+    private final String displayName;
+    private final NormalizedNameIdentity identity;
+    private final long size;
+    private final Payload payload;
+    private final IoContext location;
+
+    /**
+     * Creates a pure data-only entry with no I/O payload, for pure family-adapter planning tests.
+     *
+     * @param location the Operation Source the entry is read from, in PREFLIGHT: a loose file or a
+     *     repacked archive at its path, or a generated source located by its name (ADR-0006)
+     */
+    public Entry(
+        String displayName, NormalizedNameIdentity identity, long size, IoContext location) {
+      this(displayName, identity, size, null, location);
+    }
+
+    /** Creates a planned entry carrying its package-private consumption contract. */
+    Entry(
+        String displayName,
+        NormalizedNameIdentity identity,
+        long size,
+        Payload payload,
+        IoContext location) {
+      this.displayName = displayName;
+      this.identity = Objects.requireNonNull(identity, "identity");
+      this.size = size;
+      this.payload = payload;
+      this.location = Objects.requireNonNull(location, "location");
+    }
+
+    /** Returns the entry's original display name before overlay normalization. */
+    public String displayName() {
+      return displayName;
+    }
+
+    /** Returns the entry's canonical normalized name identity. */
+    public NormalizedNameIdentity identity() {
+      return identity;
+    }
+
+    /** Returns the entry's declared uncompressed byte length. */
+    public long size() {
+      return size;
+    }
+
+    /** Returns the entry's PREFLIGHT Operation Source location. */
+    public IoContext location() {
+      return location;
     }
 
     /** Returns the entry's PROCESSING location at its source, for one operation-wide ordinal. */
-    public IoContext processing(long ordinal) {
+    IoContext processing(long ordinal) {
       return location.at(OperationPhase.PROCESSING, OptionalLong.of(ordinal));
+    }
+
+    @Override
+    public String toString() {
+      return "Entry[displayName="
+          + displayName
+          + ", identity="
+          + identity
+          + ", size="
+          + size
+          + ", location="
+          + location
+          + "]";
     }
   }
 
   /** Owns source handles only for a synchronous consumption, including final source validation. */
   @FunctionalInterface
-  public interface Payload {
+  interface Payload {
     /**
      * Consumes the stable source and closes all source-owned resources before returning.
      *
@@ -530,7 +429,7 @@ public final class PackSources {
 
   /** Borrows a source channel until returning; callers must not retain or close that channel. */
   @FunctionalInterface
-  public interface Reader {
+  interface Reader {
     /** Reads a borrowed sequential source without retaining it after this call. */
     void read(ReadableByteChannel channel) throws IOException;
   }

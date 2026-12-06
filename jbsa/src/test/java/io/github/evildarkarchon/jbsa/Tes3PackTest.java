@@ -529,6 +529,34 @@ class Tes3PackTest {
     assertEquals("maxMetadataBytes", failure.diagnostics().getFirst().values().get("field"));
   }
 
+  /** Repacking a TES3 archive charges the exact source and destination metadata bytes. */
+  @Test
+  void repackChargesSourceMetadataAtExactLimit() throws Exception {
+    Path source = temporary.resolve("source-limit.bsa");
+    BethesdaArchives.standard()
+        .pack(
+            request(
+                source,
+                List.of(generated("meshes/a.nif", new byte[] {7})),
+                PackOptions.standard(),
+                ResourceLimits.standard()),
+            OperationControl.standard());
+    // 12 header + 8 size/offset + 4 name-offset + 13 ("meshes\a.nif\0") + 8 hash = 45 per archive.
+    long totalMetadata = 90;
+
+    PackTestSupport.assertRepackMetadataLimit(
+        request(
+            temporary.resolve("rejected-limit.bsa"),
+            List.of(new PackSource.DetectedPath(source)),
+            PackOptions.standard(),
+            PackTestSupport.metadataLimit(totalMetadata - 1)),
+        request(
+            temporary.resolve("accepted-limit.bsa"),
+            List.of(new PackSource.DetectedPath(source)),
+            PackOptions.standard(),
+            PackTestSupport.metadataLimit(totalMetadata)));
+  }
+
   /** Uses explicit choices while retaining the safe public request policy defaults. */
   private static PackRequest request(
       Path target, List<PackSource> sources, PackOptions options, ResourceLimits limits) {
