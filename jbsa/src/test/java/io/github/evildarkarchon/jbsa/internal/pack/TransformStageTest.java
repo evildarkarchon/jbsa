@@ -471,9 +471,7 @@ class TransformStageTest {
     byte[] bytes = content.getBytes(StandardCharsets.US_ASCII);
     return new PackSources.Entry(
         name,
-        name,
-        name.getBytes(StandardCharsets.US_ASCII),
-        0,
+        NormalizedNameIdentity.from(name, StandardCharsets.US_ASCII).orElseThrow(),
         bytes.length,
         (reader, processing) -> reader.read(Channels.newChannel(new ByteArrayInputStream(bytes))),
         location);
@@ -483,9 +481,7 @@ class TransformStageTest {
   private static PackSources.Entry entry(String name, long size, PackSources.Payload payload) {
     return new PackSources.Entry(
         name,
-        name,
-        name.getBytes(StandardCharsets.US_ASCII),
-        0,
+        NormalizedNameIdentity.from(name, StandardCharsets.US_ASCII).orElseThrow(),
         size,
         payload,
         IoContext.generated(name, Operation.PACK));

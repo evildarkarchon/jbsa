@@ -2,14 +2,10 @@ package io.github.evildarkarchon.jbsa.internal.io;
 
 import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.ba2.Ba2Layout;
-import io.github.evildarkarchon.jbsa.internal.tes3.Tes3Names;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
 import java.nio.channels.ReadableByteChannel;
-import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
@@ -63,12 +59,6 @@ public final class PackSources {
     }
   }
 
-  /** Expands each supplied root independently and preserves later-source replacement semantics. */
-  public static List<Entry> plan(
-      PackRequest request, OperationSession operation, ResourceBudget budget) throws IOException {
-    return plan(request, operation, budget, StandardCharsets.US_ASCII);
-  }
-
   /**
    * Plans names under a format-selected encoding while retaining Unicode overlay identity. The
    * format writer must still validate encoded-byte qualification and wire-name aliases.
@@ -76,7 +66,7 @@ public final class PackSources {
   public static List<Entry> plan(
       PackRequest request, OperationSession operation, ResourceBudget budget, Charset encoding)
       throws IOException {
-    Map<String, Entry> overlay = new LinkedHashMap<>();
+    Map<NormalizedNameIdentity, Entry> overlay = new LinkedHashMap<>();
     for (PackSource source : request.sources()) {
       operation.checkpoint(OperationPhase.PREFLIGHT, OptionalLong.empty());
       if (source instanceof PackSource.GeneratedEntry generated) {
@@ -111,7 +101,9 @@ public final class PackSources {
             // A raw tree-walk fault, such as an unreadable directory, is SOURCE at the walked root.
             throw context.structure(failure);
           }
-          discovered.sort(Comparator.comparing(Entry::identity).thenComparing(Entry::displayName));
+          discovered.sort(
+              Comparator.comparing((Entry entry) -> entry.identity().value())
+                  .thenComparing(Entry::displayName));
           for (Entry entry : discovered)
             if (included(entry.displayName, request.options())) overlay.put(entry.identity, entry);
         } else if (shape.regular()) {
@@ -409,7 +401,8 @@ public final class PackSources {
   }
 
   /**
-   * Strictly encodes an eligible Unicode name before it can participate in an overlay.
+   * Normalizes and admits an eligible Unicode name under the selected encoding before it can
+   * participate in an overlay.
    *
    * @param location the entry's source location, which also locates a name it cannot encode
    */
@@ -419,29 +412,13 @@ public final class PackSources {
     var identity = NormalizedNameIdentity.from(name, encoding);
     if (identity.isEmpty())
       throw location.failure(FailureKind.POLICY, "pack.invalid-encode-name", null);
-    byte[] bytes;
-    try {
-      ByteBuffer encoded =
-          encoding.newEncoder().encode(CharBuffer.wrap(identity.orElseThrow().value()));
-      bytes = new byte[encoded.remaining()];
-      encoded.get(bytes);
-    } catch (CharacterCodingException failure) {
-      throw location.failure(FailureKind.POLICY, "pack.invalid-encode-name", failure);
-    }
-    return new Entry(
-        name,
-        identity.orElseThrow().value(),
-        bytes,
-        Tes3Names.hash(bytes),
-        size,
-        payload,
-        location);
+    return new Entry(name, identity.orElseThrow(), size, payload, location);
   }
 
   /** Counts source candidates before filtering or replacement, then admits a matching entry. */
   private static void admit(
       Entry entry,
-      Map<String, Entry> overlay,
+      Map<NormalizedNameIdentity, Entry> overlay,
       PackRequest request,
       OperationSession operation,
       ResourceBudget budget)
@@ -450,11 +427,11 @@ public final class PackSources {
     if (included(entry.displayName, request.options())) overlay.put(entry.identity, entry);
   }
 
-  /** Reserves candidate objects and encoded metadata before growing the source plan. */
+  /** Reserves candidate objects and identity metadata before growing the source plan. */
   private static void account(Entry entry, OperationSession operation, ResourceBudget budget)
       throws IOException {
     operation.advance(ProgressMetric.ENTRIES, 1);
-    budget.reserve(512L + entry.name.length * 8L, 0, 0, 0);
+    budget.reserve(512L + entry.identity.value().length() * 8L, 0, 0, 0);
   }
 
   /** Applies union masks to the complete basename using locale-independent ASCII folding. */
@@ -499,15 +476,14 @@ public final class PackSources {
    */
   public record Entry(
       String displayName,
-      String identity,
-      byte[] name,
-      long hash,
+      NormalizedNameIdentity identity,
       long size,
       Payload payload,
       IoContext location) {
-    /** Requires the source location every processing failure of the entry reports. */
+    /** Requires the canonical identity and source location every entry carries. */
     public Entry {
-      java.util.Objects.requireNonNull(location, "location");
+      Objects.requireNonNull(identity, "identity");
+      Objects.requireNonNull(location, "location");
     }
 
     /** Returns the entry's PROCESSING location at its source, for one operation-wide ordinal. */

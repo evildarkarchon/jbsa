@@ -359,7 +359,7 @@ class BsaAdapterTest {
   private static Map<String, Admitted.Planned<BsaAdapter.WireName>> byName(
       List<Admitted.Planned<BsaAdapter.WireName>> planned) {
     var byName = new HashMap<String, Admitted.Planned<BsaAdapter.WireName>>();
-    for (var entry : planned) byName.put(entry.source().identity(), entry);
+    for (var entry : planned) byName.put(entry.source().identity().value(), entry);
     return byName;
   }
 
@@ -435,9 +435,7 @@ class BsaAdapterTest {
   private static PackSources.Entry entry(String identity, long size) {
     return new PackSources.Entry(
         identity,
-        identity,
-        identity.getBytes(StandardCharsets.US_ASCII),
-        0,
+        new NormalizedNameIdentity(identity),
         size,
         (reader, processing) -> {
           throw new AssertionError("Adapters must not read payloads");

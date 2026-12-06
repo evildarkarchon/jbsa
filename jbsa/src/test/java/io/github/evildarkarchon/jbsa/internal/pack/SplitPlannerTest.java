@@ -4,12 +4,12 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.evildarkarchon.jbsa.ArchiveException;
 import io.github.evildarkarchon.jbsa.FailureKind;
+import io.github.evildarkarchon.jbsa.NormalizedNameIdentity;
 import io.github.evildarkarchon.jbsa.Operation;
 import io.github.evildarkarchon.jbsa.PackOptions;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
 import io.github.evildarkarchon.jbsa.internal.io.PackSources;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -131,9 +131,7 @@ final class SplitPlannerTest {
     var entry =
         new PackSources.Entry(
             name,
-            name,
-            name.getBytes(StandardCharsets.US_ASCII),
-            0,
+            new NormalizedNameIdentity(name),
             size,
             (reader, processing) -> {
               throw new AssertionError("Splitting must not read payloads");

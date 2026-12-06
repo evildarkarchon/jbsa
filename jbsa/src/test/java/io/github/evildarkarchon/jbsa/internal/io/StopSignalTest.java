@@ -6,6 +6,7 @@ import io.github.evildarkarchon.jbsa.*;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -97,7 +98,8 @@ class StopSignalTest {
                       new PackSource.NamedFile("Data/loose.bin", loose)),
                   Optional.empty()),
               session,
-              budget);
+              budget,
+              StandardCharsets.US_ASCII);
       for (int index = 0; index < entries.size(); index++) {
         for (StopSignal stop : new StopSignal[] {new OperationStopped(), new WorkerStopped()}) {
           PackSources.Entry entry = entries.get(index);
@@ -236,7 +238,8 @@ class StopSignalTest {
                                   sources,
                                   Optional.empty()),
                               session,
-                              budget);
+                              budget,
+                              StandardCharsets.US_ASCII);
                       session.accept(reason);
                       consumption.consume(session, entries);
                       throw new AssertionError("The consumption did not stop");

@@ -200,9 +200,7 @@ public final class Ba2Adapter implements FamilyAdapter<Ba2Adapter.Key> {
       Set<NormalizedNameIdentity> wireIdentities = new HashSet<>();
       for (PackSources.Entry source : sources) {
         PackOptions.Compression selected =
-            options
-                .entryCompression()
-                .getOrDefault(new NormalizedNameIdentity(source.identity()), options.compression());
+            options.entryCompression().getOrDefault(source.identity(), options.compression());
         boolean compressed =
             dds
                 || selected == PackOptions.Compression.ZLIB

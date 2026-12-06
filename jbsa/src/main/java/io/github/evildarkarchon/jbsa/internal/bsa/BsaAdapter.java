@@ -160,11 +160,9 @@ public final class BsaAdapter implements FamilyAdapter<BsaAdapter.WireName> {
         throws ArchiveException {
       List<Planned<WireName>> planned = new ArrayList<>(sources.size());
       for (PackSources.Entry source : sources) {
-        String identity = source.identity();
+        String identity = source.identity().value();
         boolean compressed =
-            options
-                    .entryCompression()
-                    .getOrDefault(new NormalizedNameIdentity(identity), options.compression())
+            options.entryCompression().getOrDefault(source.identity(), options.compression())
                 == familyCodec;
         int separator = identity.lastIndexOf('\\');
         if (separator <= 0 || separator == identity.length() - 1)
@@ -319,7 +317,7 @@ public final class BsaAdapter implements FamilyAdapter<BsaAdapter.WireName> {
         return explicit.value();
       boolean retain = false;
       for (Placed<WireName> entry : part) {
-        int classification = classify(entry.planned().source().identity());
+        int classification = classify(entry.planned().source().identity().value());
         retain |= classification == 5 || classification == 9;
       }
       return (version == 0x67 ? 0x603 : 3)
@@ -343,7 +341,7 @@ public final class BsaAdapter implements FamilyAdapter<BsaAdapter.WireName> {
     private long automaticFileFlags(List<Placed<WireName>> part) {
       long files = 0;
       for (Placed<WireName> entry : part) {
-        files |= CONTRIBUTIONS[classify(entry.planned().source().identity())];
+        files |= CONTRIBUTIONS[classify(entry.planned().source().identity().value())];
         if (version == 0x67
             && new String(entry.planned().key().name(), StandardCharsets.US_ASCII).endsWith(".xml"))
           files |= 4;
