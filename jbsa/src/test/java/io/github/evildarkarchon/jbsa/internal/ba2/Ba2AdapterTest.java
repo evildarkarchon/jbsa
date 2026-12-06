@@ -519,12 +519,9 @@ class Ba2AdapterTest {
 
   /** A planned source whose payload pure adapter methods never consume. */
   private static PackSources.Entry entry(String display, long size) {
-    String identity = display.replace('/', '\\').toLowerCase(Locale.ROOT);
     return new PackSources.Entry(
         display,
-        identity,
-        identity.getBytes(StandardCharsets.US_ASCII),
-        0,
+        new NormalizedNameIdentity(display.replace('/', '\\').toLowerCase(Locale.ROOT)),
         size,
         (reader, processing) -> {
           throw new AssertionError("Adapters must not read payloads");

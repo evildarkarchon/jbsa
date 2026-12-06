@@ -9,6 +9,8 @@ import io.github.evildarkarchon.jbsa.internal.pack.Admitted;
 import io.github.evildarkarchon.jbsa.internal.pack.FamilyAdapter;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -104,18 +106,30 @@ public final class Tes3Adapter implements FamilyAdapter<Tes3Adapter.WireName> {
     }
 
     /**
-     * Rejects a size that cannot be encoded before splitting or charging the decoded-size limit,
-     * then returns stored entries in hash order.
+     * Strictly encodes each canonical identity as US-ASCII, computes its TES3 hash, rejects a size
+     * that cannot be encoded before splitting or charging the decoded-size limit, then returns
+     * stored entries in hash order.
      */
     @Override
     public List<Planned<WireName>> plan(List<PackSources.Entry> sources, IoContext context)
         throws ArchiveException {
       List<Planned<WireName>> planned = new ArrayList<>(sources.size());
       for (PackSources.Entry source : sources) {
+        byte[] bytes;
+        try {
+          ByteBuffer encoded =
+              StandardCharsets.US_ASCII
+                  .newEncoder()
+                  .encode(CharBuffer.wrap(source.identity().value()));
+          bytes = new byte[encoded.remaining()];
+          encoded.get(bytes);
+        } catch (CharacterCodingException failure) {
+          throw context.failure(FailureKind.POLICY, "pack.invalid-encode-name", failure);
+        }
         checkU32(source.size(), context);
         planned.add(
             new Planned<>(
-                source, new WireName(source.name(), source.hash()), PayloadCodec.STORED, NO_FRAME));
+                source, new WireName(bytes, Tes3Names.hash(bytes)), PayloadCodec.STORED, NO_FRAME));
       }
       planned.sort(OUTPUT_ORDER);
       return planned;
