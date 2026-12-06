@@ -355,7 +355,7 @@ public final class TransformStage implements AutoCloseable {
         encoded =
             SpillBuffer.openPrecharged(
                 scratchParent, budget, processing, lease, encoding.outputBound());
-        try (ReadableByteChannel input = channel(raw)) {
+        try (ReadableByteChannel input = PayloadWindows.channel(raw::read, 0, raw.size())) {
           encoding.encoder().encode(input, source.size(), encoded, checkpoint, lease, processing);
         }
         encoded.seal();
@@ -458,7 +458,7 @@ public final class TransformStage implements AutoCloseable {
     /** Exposes a sequential view of the private spool without transferring its ownership. */
     public ReadableByteChannel channel() {
       if (result.raw() == null) throw new IllegalStateException("This source kept no raw spool");
-      return TransformStage.channel(result.raw());
+      return PayloadWindows.channel(result.raw()::read, 0, result.raw().size());
     }
 
     /** Reports whether a worker also finished the independent transform for this source. */
@@ -469,7 +469,7 @@ public final class TransformStage implements AutoCloseable {
     /** Exposes the private transformed bytes for ordered coordinator copy into archive scratch. */
     public ReadableByteChannel encodedChannel() {
       if (!hasEncoded()) throw new IllegalStateException("This source was not transformed");
-      return TransformStage.channel(result.encoded());
+      return PayloadWindows.channel(result.encoded()::read, 0, result.encoded().size());
     }
 
     /** Returns the exact transformed extent after the worker has sealed its private result. */
@@ -483,37 +483,5 @@ public final class TransformStage implements AutoCloseable {
     public void close() throws IOException {
       outcome.close();
     }
-  }
-
-  /** Opens a borrowed sequential view without transferring private spool ownership. */
-  private static ReadableByteChannel channel(SpillBuffer spool) {
-    return new ReadableByteChannel() {
-      private long position;
-
-      /** Reads a bounded source window at an absolute position. */
-      @Override
-      public int read(ByteBuffer bytes) throws IOException {
-        if (position == spool.size()) return -1;
-        int count = (int) Math.min(bytes.remaining(), spool.size() - position);
-        ByteBuffer window = bytes.slice();
-        window.limit(count);
-        spool.read(position, window);
-        bytes.position(bytes.position() + count);
-        position += count;
-        return count;
-      }
-
-      /** The parent input controls the spool lifetime. */
-      @Override
-      public boolean isOpen() {
-        return true;
-      }
-
-      /** The enclosing Input closes the private spool after ordered consumption. */
-      @Override
-      public void close() {
-        // The channel borrows the spool; the enclosing result owns cleanup.
-      }
-    };
   }
 }

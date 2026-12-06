@@ -1,4 +1,4 @@
-package io.github.evildarkarchon.jbsa.internal.io;
+package io.github.evildarkarchon.jbsa.internal.pack;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -8,6 +8,7 @@ import io.github.evildarkarchon.jbsa.DiagnosticLocation;
 import io.github.evildarkarchon.jbsa.FailureKind;
 import io.github.evildarkarchon.jbsa.Operation;
 import io.github.evildarkarchon.jbsa.OperationPhase;
+import io.github.evildarkarchon.jbsa.internal.io.IoContext;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
