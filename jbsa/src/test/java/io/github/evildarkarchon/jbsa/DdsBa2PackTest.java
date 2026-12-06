@@ -387,6 +387,88 @@ class DdsBa2PackTest {
     assertFalse(Files.exists(target));
   }
 
+  /**
+   * Repacking DX10 BA2 sources charges the exact wire metadata bytes across both Fallout 4 v1
+   * (24-byte header) and Starfield v3 (36-byte header) layouts.
+   */
+  @Test
+  void repackChargesDdsSourceMetadataAtExactLimit() throws Exception {
+    byte[] dds = bc1(4, 4, 1, 8);
+    // FO4 v1: 94 source index (24 header + 24 texture + 24 chunk + 2+20 name) + 128 DDS envelope
+    // header + 94 destination index = 316 total.
+    Path fo4Source = temporary.resolve("fo4-dds-source.ba2");
+    BethesdaArchives.standard().pack(request(fo4Source, dds), OperationControl.standard());
+    assertRepackMetadataLimit(
+        repackRequest(
+            request(temporary.resolve("fo4-dds-rejected.ba2"), dds), fo4Source, metadataLimit(315)),
+        repackRequest(
+            request(temporary.resolve("fo4-dds-accepted.ba2"), dds),
+            fo4Source,
+            metadataLimit(316)));
+
+    // Starfield v3: 106 source index (36 header + 24 texture + 24 chunk + 2+20 name) + 128 DDS
+    // envelope header + 106 destination index = 340 total.
+    Path sfSource = temporary.resolve("sf-dds-source.ba2");
+    BethesdaArchives.standard()
+        .pack(
+            starfieldRequest(sfSource, dds, PackOptions.Compression.LZ4_RAW),
+            OperationControl.standard());
+    assertRepackMetadataLimit(
+        repackRequest(
+            starfieldRequest(
+                temporary.resolve("sf-dds-rejected.ba2"), dds, PackOptions.Compression.LZ4_RAW),
+            sfSource,
+            metadataLimit(339)),
+        repackRequest(
+            starfieldRequest(
+                temporary.resolve("sf-dds-accepted.ba2"), dds, PackOptions.Compression.LZ4_RAW),
+            sfSource,
+            metadataLimit(340)));
+  }
+
+  /** Asserts exact maxMetadataBytes rejection and acceptance for one DX10 BA2 repack. */
+  private static void assertRepackMetadataLimit(PackRequest rejected, PackRequest accepted)
+      throws Exception {
+    ArchiveException failure =
+        assertThrows(
+            ArchiveException.class,
+            () -> BethesdaArchives.standard().pack(rejected, OperationControl.standard()));
+    assertEquals(FailureKind.POLICY, failure.kind());
+    assertEquals("maxMetadataBytes", failure.diagnostics().getFirst().values().get("field"));
+    assertFalse(Files.exists(rejected.destination()));
+    BethesdaArchives.standard().pack(accepted, OperationControl.standard());
+    assertTrue(Files.isRegularFile(accepted.destination()));
+  }
+
+  /** Rewrites a DX10 pack template to repack one archive source under explicit resource limits. */
+  private static PackRequest repackRequest(PackRequest base, Path source, ResourceLimits limits) {
+    return new PackRequest(
+        base.destination(),
+        base.family(),
+        base.encoding(),
+        base.compatibilityProfile(),
+        List.of(new PackSource.DetectedPath(source)),
+        base.targetPolicy(),
+        base.diagnosticPolicy(),
+        limits,
+        base.workerSelection(),
+        base.options(),
+        base.ddsTarget());
+  }
+
+  /** Sets only the metadata ceiling on the standard public resource limits. */
+  private static ResourceLimits metadataLimit(long metadataBytes) {
+    ResourceLimits standard = ResourceLimits.standard();
+    return new ResourceLimits(
+        standard.maxEntries(),
+        metadataBytes,
+        standard.maxDecodedBytes(),
+        standard.maxScratchBytes(),
+        standard.maxOutputs(),
+        standard.maxDiagnostics(),
+        standard.maxSecondaryFailures());
+  }
+
   /** Supplies a deliberately noncanonical but valid input header to exercise reconstruction. */
   static byte[] bc1(int width, int height, int mips, int payloadSize) {
     ByteBuffer source = ByteBuffer.allocate(128 + payloadSize).order(ByteOrder.LITTLE_ENDIAN);
