@@ -62,6 +62,9 @@ class StopSignalTest {
     Path loose = directory.resolve("loose.bin");
     Files.write(loose, new byte[] {1, 2, 3});
     SourceFile source = SourceFile.plan(loose);
+    IoContext processing =
+        IoContext.source(loose.toAbsolutePath().normalize(), Operation.PACK)
+            .at(OperationPhase.PROCESSING, OptionalLong.of(0));
     assertStopReachesTemplate(
         directory,
         (session, entries) ->
@@ -69,7 +72,8 @@ class StopSignalTest {
                 input -> {
                   session.checkpoint(OperationPhase.PROCESSING, OptionalLong.of(0));
                   return null;
-                }),
+                },
+                processing),
         List.of(new PackSource.NamedFile("Data/loose.bin", loose)));
   }
 
@@ -117,6 +121,9 @@ class StopSignalTest {
                           processing)));
         }
       }
+      IoContext looseProcessing =
+          IoContext.source(loose.toAbsolutePath().normalize(), Operation.PACK)
+              .at(OperationPhase.PROCESSING, OptionalLong.of(1));
       for (StopSignal stop : new StopSignal[] {new OperationStopped(), new WorkerStopped()}) {
         assertSame(
             stop,
@@ -127,7 +134,8 @@ class StopSignalTest {
                         .consume(
                             input -> {
                               throw stop;
-                            })));
+                            },
+                            looseProcessing)));
       }
     }
   }
