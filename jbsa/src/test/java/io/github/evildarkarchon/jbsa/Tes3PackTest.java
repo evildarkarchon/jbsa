@@ -544,46 +544,17 @@ class Tes3PackTest {
     // 12 header + 8 size/offset + 4 name-offset + 13 ("meshes\a.nif\0") + 8 hash = 45 per archive.
     long totalMetadata = 90;
 
-    Path rejected = temporary.resolve("rejected-limit.bsa");
-    ArchiveException failure =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                BethesdaArchives.standard()
-                    .pack(
-                        request(
-                            rejected,
-                            List.of(new PackSource.DetectedPath(source)),
-                            PackOptions.standard(),
-                            metadataLimit(totalMetadata - 1)),
-                        OperationControl.standard()));
-    assertEquals(FailureKind.POLICY, failure.kind());
-    assertEquals("maxMetadataBytes", failure.diagnostics().getFirst().values().get("field"));
-    assertFalse(Files.exists(rejected));
-
-    Path accepted = temporary.resolve("accepted-limit.bsa");
-    BethesdaArchives.standard()
-        .pack(
-            request(
-                accepted,
-                List.of(new PackSource.DetectedPath(source)),
-                PackOptions.standard(),
-                metadataLimit(totalMetadata)),
-            OperationControl.standard());
-    assertTrue(Files.isRegularFile(accepted));
-  }
-
-  /** Sets only the metadata ceiling on the standard public resource limits. */
-  private static ResourceLimits metadataLimit(long metadataBytes) {
-    ResourceLimits standard = ResourceLimits.standard();
-    return new ResourceLimits(
-        standard.maxEntries(),
-        metadataBytes,
-        standard.maxDecodedBytes(),
-        standard.maxScratchBytes(),
-        standard.maxOutputs(),
-        standard.maxDiagnostics(),
-        standard.maxSecondaryFailures());
+    PackTestSupport.assertRepackMetadataLimit(
+        request(
+            temporary.resolve("rejected-limit.bsa"),
+            List.of(new PackSource.DetectedPath(source)),
+            PackOptions.standard(),
+            PackTestSupport.metadataLimit(totalMetadata - 1)),
+        request(
+            temporary.resolve("accepted-limit.bsa"),
+            List.of(new PackSource.DetectedPath(source)),
+            PackOptions.standard(),
+            PackTestSupport.metadataLimit(totalMetadata)));
   }
 
   /** Uses explicit choices while retaining the safe public request policy defaults. */

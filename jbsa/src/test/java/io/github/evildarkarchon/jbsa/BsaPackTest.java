@@ -513,88 +513,32 @@ class BsaPackTest {
     // 36 header + 16 folder + (1+7) folder name + 16 file + 6 basename = 82 per archive.
     long totalMetadata = 164;
 
-    Path rejected = temporary.resolve("rejected-limit.bsa");
-    ArchiveException failure =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                BethesdaArchives.standard()
-                    .pack(
-                        request(
-                            rejected,
-                            PackOptions.standard(),
-                            metadataLimit(totalMetadata - 1),
-                            new PackSource.DetectedPath(source)),
-                        OperationControl.standard()));
-    assertEquals(FailureKind.POLICY, failure.kind());
-    assertEquals("maxMetadataBytes", failure.diagnostics().getFirst().values().get("field"));
-    assertFalse(Files.exists(rejected));
-
-    Path accepted = temporary.resolve("accepted-limit.bsa");
-    BethesdaArchives.standard()
-        .pack(
+    PackTestSupport.assertRepackMetadataLimit(
+        PackTestSupport.withLimits(
             request(
-                accepted,
+                temporary.resolve("rejected-limit.bsa"),
                 PackOptions.standard(),
-                metadataLimit(totalMetadata),
                 new PackSource.DetectedPath(source)),
-            OperationControl.standard());
-    assertTrue(Files.isRegularFile(accepted));
-  }
-
-  /** Builds a canonical 0x67 request with explicit resource limits through the public API. */
-  private static PackRequest request(
-      Path target, PackOptions options, ResourceLimits limits, PackSource... sources) {
-    var base = request(target, options, sources);
-    return new PackRequest(
-        base.destination(),
-        base.family(),
-        base.encoding(),
-        base.compatibilityProfile(),
-        base.sources(),
-        base.targetPolicy(),
-        base.diagnosticPolicy(),
-        limits,
-        base.workerSelection(),
-        base.options(),
-        base.ddsTarget());
-  }
-
-  /** Sets only the metadata ceiling on the standard public resource limits. */
-  private static ResourceLimits metadataLimit(long metadataBytes) {
-    ResourceLimits standard = ResourceLimits.standard();
-    return new ResourceLimits(
-        standard.maxEntries(),
-        metadataBytes,
-        standard.maxDecodedBytes(),
-        standard.maxScratchBytes(),
-        standard.maxOutputs(),
-        standard.maxDiagnostics(),
-        standard.maxSecondaryFailures());
+            PackTestSupport.metadataLimit(totalMetadata - 1)),
+        PackTestSupport.withLimits(
+            request(
+                temporary.resolve("accepted-limit.bsa"),
+                PackOptions.standard(),
+                new PackSource.DetectedPath(source)),
+            PackTestSupport.metadataLimit(totalMetadata)));
   }
 
   /** Builds a canonical 0x67 request through the public request model. */
   private static PackRequest request(Path target, PackOptions options, PackSource... sources) {
-    var standard =
+    return PackTestSupport.withOptions(
         PackRequest.standard(
             target,
             ArchiveFamily.TES4_BSA,
             new ArchiveEncoding(
                 Optional.of(new WireVersion(0x67)), Optional.empty(), OptionalLong.empty()),
             List.of(sources),
-            Optional.empty());
-    return new PackRequest(
-        standard.destination(),
-        standard.family(),
-        standard.encoding(),
-        standard.compatibilityProfile(),
-        standard.sources(),
-        standard.targetPolicy(),
-        standard.diagnosticPolicy(),
-        standard.resourceLimits(),
-        standard.workerSelection(),
-        options,
-        standard.ddsTarget());
+            Optional.empty()),
+        options);
   }
 
   /** Supplies a fresh bounded payload for each source consumption. */

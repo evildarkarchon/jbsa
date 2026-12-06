@@ -5,13 +5,17 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
@@ -91,25 +95,14 @@ class PackSourceLocationTest {
                     }),
                 new PackSource.NamedFile("Data/b.bin", loose)),
             Optional.empty());
-    var sequential = sequentialRequest(planned);
+    var sequential = PackTestSupport.withWorkers(planned, new WorkerSelection.UpTo(1));
 
     var failure =
         assertThrows(
             ArchiveException.class,
             () -> BethesdaArchives.standard().pack(sequential, OperationControl.standard()));
 
-    assertEquals(FailureKind.SOURCE, failure.kind());
-    assertEquals(Optional.of("source.changed"), failure.primaryFailure().diagnosticIdentifier());
-    assertEquals(OperationPhase.PROCESSING, failure.primaryFailure().phase());
-    assertEquals(OptionalLong.of(1), failure.primaryFailure().ordinal());
-    var location = failure.primaryFailure().location().orElseThrow();
-    assertEquals(Optional.of(loose), location.archive());
-    assertEquals(Optional.empty(), location.artifact());
-    assertEquals(OptionalLong.of(1), location.entryOrdinal());
-    var diagnostic = failure.diagnostics().getFirst();
-    assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
-    assertEquals(Optional.of(loose), diagnostic.location().archive());
-    assertEquals(OptionalLong.of(1), diagnostic.location().entryOrdinal());
+    assertSourceProcessingFailure(failure, loose, 1, FailureKind.SOURCE, "source.changed");
     assertFalse(Files.exists(destination));
   }
 
@@ -121,18 +114,7 @@ class PackSourceLocationTest {
   void repackedSourceConsumptionFailureCarriesProcessingPhaseAndEntryOrdinal(
       @TempDir Path directory) throws Exception {
     Path sourceArchive = directory.resolve("source.ba2").toAbsolutePath().normalize();
-    var seed =
-        PackRequest.standard(
-            sourceArchive,
-            ArchiveFamily.FO4_GENERAL_BA2,
-            GENERAL,
-            List.of(
-                new PackSource.GeneratedEntry(
-                    "Data/b.bin",
-                    3,
-                    () -> Channels.newChannel(new ByteArrayInputStream(new byte[] {4, 5, 6})))),
-            Optional.empty());
-    BethesdaArchives.standard().pack(seed, OperationControl.standard());
+    seedSingleEntryArchive(sourceArchive);
 
     Path destination = directory.resolve("repacked.ba2");
     var planned =
@@ -150,42 +132,96 @@ class PackSourceLocationTest {
                     }),
                 new PackSource.DetectedPath(sourceArchive)),
             Optional.empty());
-    var sequential = sequentialRequest(planned);
+    var sequential = PackTestSupport.withWorkers(planned, new WorkerSelection.UpTo(1));
 
     var failure =
         assertThrows(
             ArchiveException.class,
             () -> BethesdaArchives.standard().pack(sequential, OperationControl.standard()));
 
-    assertEquals(FailureKind.SOURCE, failure.kind());
-    assertEquals(Optional.of("source.changed"), failure.primaryFailure().diagnosticIdentifier());
-    assertEquals(OperationPhase.PROCESSING, failure.primaryFailure().phase());
-    assertEquals(OptionalLong.of(1), failure.primaryFailure().ordinal());
-    var location = failure.primaryFailure().location().orElseThrow();
-    assertEquals(Optional.of(sourceArchive), location.archive());
-    assertEquals(Optional.empty(), location.artifact());
-    assertEquals(OptionalLong.of(1), location.entryOrdinal());
-    var diagnostic = failure.diagnostics().getFirst();
-    assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
-    assertEquals(Optional.of(sourceArchive), diagnostic.location().archive());
-    assertEquals(OptionalLong.of(1), diagnostic.location().entryOrdinal());
+    assertSourceProcessingFailure(failure, sourceArchive, 1, FailureKind.SOURCE, "source.changed");
     assertFalse(Files.exists(destination));
   }
 
-  /** Forces sequential consumption so entry 0 runs deterministically before entry 1. */
-  private static PackRequest sequentialRequest(PackRequest planned) {
-    return new PackRequest(
-        planned.destination(),
-        planned.family(),
-        planned.encoding(),
-        planned.compatibilityProfile(),
-        planned.sources(),
-        planned.targetPolicy(),
-        planned.diagnosticPolicy(),
-        planned.resourceLimits(),
-        new WorkerSelection.UpTo(1),
-        planned.options(),
-        planned.ddsTarget());
+  /**
+   * A repacked-archive reopen failure during PROCESSING (after source revalidation passes) carries
+   * PROCESSING and the entry ordinal on both Failure and DiagnosticLocation directly.
+   */
+  @Test
+  void repackedSourceReopenFailureCarriesProcessingPhaseAndEntryOrdinal(@TempDir Path directory)
+      throws Exception {
+    Path sourceArchive = directory.resolve("source-corrupt.ba2").toAbsolutePath().normalize();
+    seedSingleEntryArchive(sourceArchive);
+    FileTime originalModified = Files.getLastModifiedTime(sourceArchive);
+
+    Path destination = directory.resolve("repacked-corrupt.ba2");
+    var planned =
+        PackRequest.standard(
+            destination,
+            ArchiveFamily.FO4_GENERAL_BA2,
+            GENERAL,
+            List.of(
+                new PackSource.GeneratedEntry(
+                    "Data/a.bin",
+                    2,
+                    () -> {
+                      // Overwrite header magic bytes in place while preserving file identity,
+                      // length, and modification time so SourceFile.revalidate passes and
+                      // PackSources reaches ArchiveReaders.open(processing, ...).
+                      try (FileChannel channel =
+                          FileChannel.open(sourceArchive, StandardOpenOption.WRITE)) {
+                        ByteBuffer corrupt = ByteBuffer.wrap(new byte[] {0, 0, 0, 0});
+                        while (corrupt.hasRemaining()) channel.write(corrupt);
+                      }
+                      Files.setLastModifiedTime(sourceArchive, originalModified);
+                      return Channels.newChannel(new ByteArrayInputStream(new byte[] {1, 2}));
+                    }),
+                new PackSource.DetectedPath(sourceArchive)),
+            Optional.empty());
+    var sequential = PackTestSupport.withWorkers(planned, new WorkerSelection.UpTo(1));
+
+    var failure =
+        assertThrows(
+            ArchiveException.class,
+            () -> BethesdaArchives.standard().pack(sequential, OperationControl.standard()));
+
+    assertSourceProcessingFailure(
+        failure, sourceArchive, 1, FailureKind.FORMAT, "archive.unrecognized");
+    assertFalse(Files.exists(destination));
+  }
+
+  /** Packs a single-entry General BA2 archive to use as a repacked pack source. */
+  private static void seedSingleEntryArchive(Path sourceArchive) throws Exception {
+    var seed =
+        PackRequest.standard(
+            sourceArchive,
+            ArchiveFamily.FO4_GENERAL_BA2,
+            GENERAL,
+            List.of(
+                new PackSource.GeneratedEntry(
+                    "Data/b.bin",
+                    3,
+                    () -> Channels.newChannel(new ByteArrayInputStream(new byte[] {4, 5, 6})))),
+            Optional.empty());
+    BethesdaArchives.standard().pack(seed, OperationControl.standard());
+  }
+
+  /** Pins PROCESSING phase, entry ordinal, and source path on both Failure and Diagnostic. */
+  private static void assertSourceProcessingFailure(
+      ArchiveException failure, Path source, long ordinal, FailureKind kind, String identifier) {
+    assertEquals(kind, failure.kind());
+    assertEquals(Optional.of(identifier), failure.primaryFailure().diagnosticIdentifier());
+    assertEquals(OperationPhase.PROCESSING, failure.primaryFailure().phase());
+    assertEquals(OptionalLong.of(ordinal), failure.primaryFailure().ordinal());
+    var location = failure.primaryFailure().location().orElseThrow();
+    assertEquals(Optional.of(source), location.archive());
+    assertEquals(Optional.empty(), location.artifact());
+    assertEquals(OptionalLong.of(ordinal), location.entryOrdinal());
+    var diagnostic = failure.diagnostics().getFirst();
+    assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
+    assertEquals(Optional.of(source), diagnostic.location().archive());
+    assertEquals(Optional.empty(), diagnostic.location().artifact());
+    assertEquals(OptionalLong.of(ordinal), diagnostic.location().entryOrdinal());
   }
 
   /**
