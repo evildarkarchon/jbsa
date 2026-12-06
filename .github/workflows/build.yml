@@ -118,7 +118,7 @@ jobs:
 
       - name: Run the complete authoritative Windows gate
         shell: pwsh
-        run: .\gradlew.bat clean verify --no-daemon
+        run: .\build\invoke-gradle.ps1 -GradleArguments @('clean', 'verify', '--no-daemon')
 
       - name: Retain complete-gate Assurance v2 evidence
         if: always()
@@ -166,7 +166,7 @@ jobs:
 
       - name: Run portable build-logic tests
         shell: pwsh
-        run: ./gradlew -p build-logic test --no-daemon
+        run: ./build/invoke-gradle.ps1 -GradleArguments @('-p', 'build-logic', 'test', '--no-daemon')
 
       - name: Run portable unit tests through the public gate
         shell: pwsh
@@ -174,4 +174,4 @@ jobs:
 
       - name: Run ordinary portable integration tests
         shell: pwsh
-        run: ./gradlew --no-daemon :jbsa:integrationTest :jbsa-cli:integrationTest :jbsa-test-support:integrationTest :jbsa-conformance-tests:integrationTest :jbsa-benchmarks:integrationTest
+        run: ./build/invoke-gradle.ps1 -GradleArguments @('--no-daemon', ':jbsa:integrationTest', ':jbsa-cli:integrationTest', ':jbsa-test-support:integrationTest', ':jbsa-conformance-tests:integrationTest', ':jbsa-benchmarks:integrationTest')

@@ -45,7 +45,7 @@ $releaseBase = 'https://github.com/adoptium/temurin25-binaries/releases/download
 $directory = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($OutputDirectory)).FullName
 $archive = Join-Path $directory $distribution.FileName
 
-Invoke-WebRequest -Uri "$releaseBase/$($distribution.FileName)" -OutFile $archive
+Invoke-WebRequest -Uri "$releaseBase/$($distribution.FileName)" -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
 $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
 if ($actual -cne $distribution.Sha256) {
     throw "Temurin $Platform archive checksum mismatch: expected $($distribution.Sha256), observed $actual."

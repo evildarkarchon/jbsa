@@ -5,6 +5,10 @@ Runs one deterministic JBSA build gate through the authoritative Gradle implemen
 .PARAMETER Gate
 The compile, unit, architecture, formatting, or Assurance v2 conformance gate to run.
 
+.PARAMETER MaxAttempts
+Maximum Gradle attempts when a transient upstream HTTP download failure (such as HTTP 429) occurs.
+Defaults to 4 in GitHub Actions and 1 locally.
+
 .NOTES
 These gates produce hosted build evidence only. They do not perform or claim Release Qualification.
 #>
@@ -12,7 +16,10 @@ These gates produce hosted build evidence only. They do not perform or claim Rel
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('compile', 'unit', 'architecture', 'formatting', 'conformance')]
-    [string] $Gate
+    [string] $Gate,
+
+    [ValidateRange(1, 10)]
+    [int] $MaxAttempts = $(if ($env:GITHUB_ACTIONS -ceq 'true') { 4 } else { 1 })
 )
 
 Set-StrictMode -Version Latest
@@ -71,7 +78,8 @@ try {
         $gradleArguments += "-PjbsaAssuranceSelection=$selection"
     }
 
-    & $gradleWrapper @gradleArguments
+    $invokeGradle = Join-Path $PSScriptRoot 'invoke-gradle.ps1'
+    & $invokeGradle -GradleWrapper $gradleWrapper -GradleArguments $gradleArguments -MaxAttempts $MaxAttempts
     if ($LASTEXITCODE -ne 0) {
         throw "The $Gate Gradle gate failed with exit code $LASTEXITCODE."
     }
