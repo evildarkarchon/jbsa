@@ -5,9 +5,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import io.github.evildarkarchon.jbsa.internal.pack.Admitted;
 import io.github.evildarkarchon.jbsa.internal.pack.PackPipeline;
+import io.github.evildarkarchon.jbsa.internal.pack.PackSources;
 import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -437,9 +437,6 @@ class BsaAdapterTest {
         identity,
         new NormalizedNameIdentity(identity),
         size,
-        (reader, processing) -> {
-          throw new AssertionError("Adapters must not read payloads");
-        },
         IoContext.generated(identity, Operation.PACK));
   }
 

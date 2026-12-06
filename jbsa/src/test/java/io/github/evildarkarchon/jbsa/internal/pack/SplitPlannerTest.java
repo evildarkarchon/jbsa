@@ -9,7 +9,6 @@ import io.github.evildarkarchon.jbsa.Operation;
 import io.github.evildarkarchon.jbsa.PackOptions;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -133,9 +132,6 @@ final class SplitPlannerTest {
             name,
             new NormalizedNameIdentity(name),
             size,
-            (reader, processing) -> {
-              throw new AssertionError("Splitting must not read payloads");
-            },
             IoContext.generated(name, Operation.PACK));
     return new Admitted.Planned<>(entry, name, PayloadCodec.STORED, new byte[0]);
   }

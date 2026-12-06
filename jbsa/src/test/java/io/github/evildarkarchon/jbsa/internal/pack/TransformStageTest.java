@@ -8,7 +8,6 @@ import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
 import io.github.evildarkarchon.jbsa.internal.io.OperationSession;
 import io.github.evildarkarchon.jbsa.internal.io.OperationStopped;
-import io.github.evildarkarchon.jbsa.internal.io.PackSources;
 import io.github.evildarkarchon.jbsa.internal.io.ResourceBudget;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -392,6 +391,35 @@ class TransformStageTest {
     byte[] digest = new byte[32];
     assertNotEquals(ContentSharing.key(9, digest, false), ContentSharing.key(9, digest, true));
     assertEquals(ContentSharing.key(9, digest, true), ContentSharing.key(9, digest.clone(), true));
+  }
+
+  /**
+   * Borrowed sequential channels over staged spools return zero for zero-remaining destination
+   * buffers without advancing or reporting premature EOF, matching loose-file channels.
+   */
+  @Test
+  void stagedChannelReturnsZeroForEmptyDestinationBuffer() throws Exception {
+    var limits = ResourceLimits.standard();
+    var operation = new OperationSession(Operation.PACK, limits, OperationControl.standard());
+    operation.begin();
+    try (var budget = ResourceBudget.forMutation(limits, CONTEXT);
+        var stage =
+            new TransformStage(
+                operation,
+                List.of(entry("a", "abc"), entry("b", "de")),
+                new WorkerSelection.UpTo(2),
+                budget,
+                CONTEXT,
+                0)) {
+      assertTrue(stage.parallel());
+      try (var input = stage.next();
+          var channel = input.channel()) {
+        assertEquals(0, channel.read(ByteBuffer.allocate(0)));
+        assertEquals("abc", read(channel, 3));
+        assertEquals(0, channel.read(ByteBuffer.allocate(0)));
+        assertEquals(-1, channel.read(ByteBuffer.allocate(1)));
+      }
+    }
   }
 
   /** Admits a codec for encoding, as the pipeline's requiredCodecs step does. */

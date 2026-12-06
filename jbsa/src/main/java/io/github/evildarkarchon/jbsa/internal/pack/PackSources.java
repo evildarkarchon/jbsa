@@ -1,8 +1,8 @@
-package io.github.evildarkarchon.jbsa.internal.io;
+package io.github.evildarkarchon.jbsa.internal.pack;
 
 import io.github.evildarkarchon.jbsa.*;
+import io.github.evildarkarchon.jbsa.internal.io.*;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.file.*;
@@ -19,9 +19,10 @@ public final class PackSources {
    *
    * @param context the entry's PROCESSING location, at its source (ADR-0006)
    */
-  public static void consume(Entry entry, Reader reader, IoContext context) throws IOException {
+  static void consume(Entry entry, Reader reader, IoContext context) throws IOException {
+    if (entry.payload == null) throw new IllegalStateException("Entry carries no payload");
     try {
-      entry.payload().consume(reader, context);
+      entry.payload.consume(reader, context);
     } catch (IOException failure) {
       // A reader's checkpoint stop or an already structured failure comes back unchanged from the
       // entry.
@@ -33,7 +34,7 @@ public final class PackSources {
    * Plans names under a format-selected encoding while retaining Unicode overlay identity. The
    * format writer must still validate encoded-byte qualification and wire-name aliases.
    */
-  public static List<Entry> plan(
+  static List<Entry> plan(
       PackRequest request, OperationSession operation, ResourceBudget budget, Charset encoding)
       throws IOException {
     Map<NormalizedNameIdentity, Entry> overlay = new LinkedHashMap<>();
@@ -171,7 +172,8 @@ public final class PackSources {
           @Override
           public FileVisitResult visitFile(Path file, BasicFileAttributes attributes)
               throws IOException {
-            if (outputPath(file, request.destination())) return FileVisitResult.CONTINUE;
+            if (PublicationTransaction.isArchivePart(file, request.destination()))
+              return FileVisitResult.CONTINUE;
             var current = shape(file);
             if (current != null && current.regular() && !current.indirection()) {
               Entry entry = loose(root.relativize(file).toString(), file, encoding);
@@ -233,29 +235,8 @@ public final class PackSources {
   /** Rejects explicit output aliases before source detection or archive expansion. */
   private static void rejectOutput(Path source, Path target, IoContext context)
       throws ArchiveException {
-    if (outputPath(source, target))
+    if (PublicationTransaction.isArchivePart(source, target))
       throw context.failure(FailureKind.POLICY, "source.output-overlap", null);
-  }
-
-  /** Recognizes the requested output and every numbered sibling using the shared filename rule. */
-  private static boolean outputPath(Path source, Path target) {
-    Path absolute = source.toAbsolutePath().normalize();
-    Path destination = target.toAbsolutePath().normalize();
-    if (!Objects.equals(absolute.getParent(), destination.getParent())) return false;
-    String actual = absolute.getFileName().toString().toLowerCase(Locale.ROOT);
-    String requested = destination.getFileName().toString().toLowerCase(Locale.ROOT);
-    if (actual.equals(requested)) return true;
-    int dot = requested.lastIndexOf('.');
-    if (dot < 0) dot = requested.length();
-    String prefix = requested.substring(0, dot);
-    String suffix = requested.substring(dot);
-    if (!actual.startsWith(prefix) || !actual.endsWith(suffix)) return false;
-    int end = actual.length() - suffix.length();
-    if (end <= prefix.length()) return false;
-    String number = actual.substring(prefix.length(), end);
-    return number.charAt(0) != '0'
-        && number.chars().allMatch(c -> c >= '0' && c <= '9')
-        && (number.length() > 1 || number.charAt(0) >= '2');
   }
 
   /**
@@ -284,38 +265,7 @@ public final class PackSources {
         (reader, processing) ->
             source.consume(
                 input -> {
-                  reader.read(
-                      new ReadableByteChannel() {
-                        private long position;
-
-                        /**
-                         * Advances within the one borrowed source without transferring
-                         * backing-handle ownership.
-                         */
-                        @Override
-                        public int read(ByteBuffer destination) throws IOException {
-                          if (!destination.hasRemaining()) return 0;
-                          if (position == input.size()) return -1;
-                          int count =
-                              (int) Math.min(destination.remaining(), input.size() - position);
-                          ByteBuffer window = destination.slice().limit(count);
-                          input.readExact(position, window);
-                          destination.position(destination.position() + count);
-                          position += count;
-                          return count;
-                        }
-
-                        @Override
-                        public boolean isOpen() {
-                          return true;
-                        }
-
-                        @Override
-                        public void close() {
-                          // SourceFile owns the borrowed backing handle through final identity
-                          // revalidation.
-                        }
-                      });
+                  reader.read(PayloadWindows.channel(input::readExact, 0, input.size()));
                   return null;
                 },
                 processing),
@@ -391,33 +341,83 @@ public final class PackSources {
   }
 
   /**
-   * Detached, canonical input with a repeatable bounded consumption contract.
-   *
-   * @param location the Operation Source the entry is read from, in PREFLIGHT: a loose file or a
-   *     repacked archive at its path, or a generated source, which has no path and is located by
-   *     its name. {@link #processing} locates the entry's processing failures there (ADR-0006).
+   * Detached, canonical input with pure metadata exposed across the family-adapter seam and
+   * package-private repeatable consumption inside the pack pipeline.
    */
-  public record Entry(
-      String displayName,
-      NormalizedNameIdentity identity,
-      long size,
-      Payload payload,
-      IoContext location) {
-    /** Requires the canonical identity and source location every entry carries. */
-    public Entry {
-      Objects.requireNonNull(identity, "identity");
-      Objects.requireNonNull(location, "location");
+  public static final class Entry {
+    private final String displayName;
+    private final NormalizedNameIdentity identity;
+    private final long size;
+    private final Payload payload;
+    private final IoContext location;
+
+    /**
+     * Creates a pure data-only entry with no I/O payload, for pure family-adapter planning tests.
+     *
+     * @param location the Operation Source the entry is read from, in PREFLIGHT: a loose file or a
+     *     repacked archive at its path, or a generated source located by its name (ADR-0006)
+     */
+    public Entry(
+        String displayName, NormalizedNameIdentity identity, long size, IoContext location) {
+      this(displayName, identity, size, null, location);
+    }
+
+    /** Creates a planned entry carrying its package-private consumption contract. */
+    Entry(
+        String displayName,
+        NormalizedNameIdentity identity,
+        long size,
+        Payload payload,
+        IoContext location) {
+      this.displayName = displayName;
+      this.identity = Objects.requireNonNull(identity, "identity");
+      this.size = size;
+      this.payload = payload;
+      this.location = Objects.requireNonNull(location, "location");
+    }
+
+    /** Returns the entry's original display name before overlay normalization. */
+    public String displayName() {
+      return displayName;
+    }
+
+    /** Returns the entry's canonical normalized name identity. */
+    public NormalizedNameIdentity identity() {
+      return identity;
+    }
+
+    /** Returns the entry's declared uncompressed byte length. */
+    public long size() {
+      return size;
+    }
+
+    /** Returns the entry's PREFLIGHT Operation Source location. */
+    public IoContext location() {
+      return location;
     }
 
     /** Returns the entry's PROCESSING location at its source, for one operation-wide ordinal. */
-    public IoContext processing(long ordinal) {
+    IoContext processing(long ordinal) {
       return location.at(OperationPhase.PROCESSING, OptionalLong.of(ordinal));
+    }
+
+    @Override
+    public String toString() {
+      return "Entry[displayName="
+          + displayName
+          + ", identity="
+          + identity
+          + ", size="
+          + size
+          + ", location="
+          + location
+          + "]";
     }
   }
 
   /** Owns source handles only for a synchronous consumption, including final source validation. */
   @FunctionalInterface
-  public interface Payload {
+  interface Payload {
     /**
      * Consumes the stable source and closes all source-owned resources before returning.
      *
@@ -429,7 +429,7 @@ public final class PackSources {
 
   /** Borrows a source channel until returning; callers must not retain or close that channel. */
   @FunctionalInterface
-  public interface Reader {
+  interface Reader {
     /** Reads a borrowed sequential source without retaining it after this call. */
     void read(ReadableByteChannel channel) throws IOException;
   }

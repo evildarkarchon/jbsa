@@ -8,6 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -392,5 +393,72 @@ class PublicationTransactionTest {
     try (var children = Files.list(directory)) {
       assertEquals(List.of(destination), children.toList());
     }
+  }
+
+  /**
+   * {@link PublicationTransaction#isArchivePart} is the exact inverse of {@link
+   * PublicationTransaction#splitPath} on the destination and every numbered sibling ({@code number
+   * >= 2}), matching case-insensitively in the same normalized parent directory.
+   */
+  @Test
+  void archivePartPredicateMatchesSplitPathRoundTripAndRejectsNonSiblings() {
+    for (String base :
+        List.of("archive.ba2", "archive", ".hidden", "trailing.", "a.b.bsa", ".a.")) {
+      Path destination = directory.resolve(base);
+      for (int number : new int[] {1, 2, 3, 9, 10, 42, 100}) {
+        Path part = PublicationTransaction.splitPath(destination, number);
+        assertTrue(
+            PublicationTransaction.isArchivePart(part, destination),
+            () -> "Expected part " + number + " (" + part + ") to match " + destination);
+        Path upper = part.resolveSibling(part.getFileName().toString().toUpperCase(Locale.ROOT));
+        assertTrue(
+            PublicationTransaction.isArchivePart(upper, destination),
+            () -> "Expected case-folded " + upper + " to match " + destination);
+        Path unnormalized =
+            part.getParent().resolve("sub").resolve("..").resolve(part.getFileName());
+        assertTrue(
+            PublicationTransaction.isArchivePart(unnormalized, destination),
+            () -> "Expected unnormalized " + unnormalized + " to match " + destination);
+      }
+    }
+
+    Path destination = directory.resolve("archive.ba2");
+    // Part 1 is the unnumbered destination itself; "1", "0", and leading zeroes are not split
+    // parts.
+    assertFalse(
+        PublicationTransaction.isArchivePart(directory.resolve("archive1.ba2"), destination));
+    assertFalse(
+        PublicationTransaction.isArchivePart(directory.resolve("archive0.ba2"), destination));
+    assertFalse(
+        PublicationTransaction.isArchivePart(directory.resolve("archive02.ba2"), destination));
+    assertFalse(
+        PublicationTransaction.isArchivePart(directory.resolve("archive002.ba2"), destination));
+    assertFalse(
+        PublicationTransaction.isArchivePart(directory.resolve("archive2a.ba2"), destination));
+    assertFalse(
+        PublicationTransaction.isArchivePart(directory.resolve("archive2.bsa"), destination));
+    assertFalse(PublicationTransaction.isArchivePart(directory.resolve("other2.ba2"), destination));
+    assertFalse(
+        PublicationTransaction.isArchivePart(directory.resolve("archive\u0662.ba2"), destination));
+
+    // Leading and trailing dot edge cases: 1 and leading zeroes stay rejected.
+    assertFalse(
+        PublicationTransaction.isArchivePart(
+            directory.resolve("1.hidden"), directory.resolve(".hidden")));
+    assertFalse(
+        PublicationTransaction.isArchivePart(
+            directory.resolve("02.hidden"), directory.resolve(".hidden")));
+    assertFalse(
+        PublicationTransaction.isArchivePart(
+            directory.resolve("trailing1."), directory.resolve("trailing.")));
+    assertFalse(
+        PublicationTransaction.isArchivePart(
+            directory.resolve("trailing02."), directory.resolve("trailing.")));
+
+    // Different parent directories never match, even with identical filenames.
+    Path otherDir = directory.resolve("other");
+    assertFalse(PublicationTransaction.isArchivePart(otherDir.resolve("archive.ba2"), destination));
+    assertFalse(
+        PublicationTransaction.isArchivePart(otherDir.resolve("archive2.ba2"), destination));
   }
 }

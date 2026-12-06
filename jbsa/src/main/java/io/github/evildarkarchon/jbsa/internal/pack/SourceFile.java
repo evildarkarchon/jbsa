@@ -1,8 +1,11 @@
-package io.github.evildarkarchon.jbsa.internal.io;
+package io.github.evildarkarchon.jbsa.internal.pack;
 
 import io.github.evildarkarchon.jbsa.ArchiveException;
 import io.github.evildarkarchon.jbsa.FailureKind;
 import io.github.evildarkarchon.jbsa.Operation;
+import io.github.evildarkarchon.jbsa.internal.io.ArchiveInput;
+import io.github.evildarkarchon.jbsa.internal.io.IoContext;
+import io.github.evildarkarchon.jbsa.internal.io.PathIdentity;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -19,7 +22,7 @@ import java.util.Objects;
  * bare reusable file key. Providers without stable identity fail closed; timestamps never
  * substitute for identity.
  */
-public final class SourceFile {
+final class SourceFile {
   private final Path path;
   private final Object fileKey;
   private final long size;
@@ -41,7 +44,7 @@ public final class SourceFile {
    * @throws ArchiveException with SOURCE for invalid input or CAPABILITY for unavailable identity
    * @throws IOException only a stop signal, which the structuring entry hands back unchanged
    */
-  public static SourceFile plan(Path path) throws IOException {
+  static SourceFile plan(Path path) throws IOException {
     return planInternal(path, SourceFile::nativeAttributes);
   }
 
@@ -127,7 +130,7 @@ public final class SourceFile {
   }
 
   /** Returns the expected byte length recorded during planning. */
-  public long size() {
+  long size() {
     return size;
   }
 
@@ -140,7 +143,7 @@ public final class SourceFile {
    * @throws ArchiveException on changed input, source I/O, or owned-handle cleanup failure; raw
    *     consumption I/O failures remain the original cause of a structured SOURCE failure
    */
-  public <T> T consume(Reader<T> reader, IoContext context) throws IOException {
+  <T> T consume(Reader<T> reader, IoContext context) throws IOException {
     Objects.requireNonNull(reader, "reader");
     Objects.requireNonNull(context, "context");
     revalidate(context);
@@ -208,7 +211,7 @@ public final class SourceFile {
 
   /** A synchronous bounded consumption step borrowing one source handle. */
   @FunctionalInterface
-  public interface Reader<T> {
+  interface Reader<T> {
     /** Returns the consumption result without retaining the input beyond this invocation. */
     T read(ArchiveInput input) throws IOException;
   }
