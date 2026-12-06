@@ -39,10 +39,12 @@ operation template, which closes it before the operation finishes and retains an
 close failure in the same outcome as the publication artifacts. Publication cleans
 its own staging and returns its artifacts; it never finishes the operation itself.
 
-Publication has three operations: `publish`, which takes the operation session,
+Publication has four operations: `publish`, which takes the operation session,
 the budget, and a sealed `Plan`; `preflightArchiveTargets`, which checks a known
-archive-part target set before any source is read; and the `splitPath` rule. The
-plan's case selects the strategy ([ADR-0005](../adr/0005-one-operation-template-and-one-publication-plan.md)):
+archive-part target set before any source is read; the `splitPath` rule; and
+`isArchivePart`, its inverse predicate recognizing the requested destination and
+its numbered Archive Part siblings. The plan's case selects the strategy
+([ADR-0005](../adr/0005-one-operation-template-and-one-publication-plan.md)):
 
 - `Plan.ArchiveSet` stages every part before one atomic set commit. It states
   whether the operation already entered PROCESSING to stabilize its payloads.

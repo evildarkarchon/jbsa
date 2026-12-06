@@ -76,7 +76,8 @@ final class SourceFileTest {
     Files.write(source, new byte[] {1});
     FileTime modified = Files.getLastModifiedTime(source);
     AtomicReference<Object> identity = new AtomicReference<>("original");
-    SourceFile planned = SourceFile.plan(source, path -> attributes(path, identity.get()));
+    SourceFile planned =
+        SourceFile.plan(source, (path, context) -> attributes(path, identity.get()));
     Files.move(source, directory.resolve("original.bin"));
     Files.write(source, new byte[] {2});
     Files.setLastModifiedTime(source, modified);
@@ -285,7 +286,8 @@ final class SourceFileTest {
     Path source = directory.resolve("changed-during-consumption.bin");
     Files.write(source, new byte[] {1});
     AtomicReference<Object> identity = new AtomicReference<>("original");
-    SourceFile planned = SourceFile.plan(source, path -> attributes(path, identity.get()));
+    SourceFile planned =
+        SourceFile.plan(source, (path, context) -> attributes(path, identity.get()));
     ArchiveException failure =
         assertThrows(
             ArchiveException.class,
@@ -312,7 +314,7 @@ final class SourceFileTest {
             () ->
                 SourceFile.plan(
                     target,
-                    path -> {
+                    (path, context) -> {
                       throw cause;
                     }));
     assertPreflight(failure, target, FailureKind.CAPABILITY, "source.identity-unavailable");
@@ -331,7 +333,7 @@ final class SourceFileTest {
     SourceFile planned =
         SourceFile.plan(
             source,
-            path ->
+            (path, context) ->
                 new IdentifiedAttributes(
                     Files.readAttributes(
                         path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS),
@@ -356,7 +358,7 @@ final class SourceFileTest {
     SourceFile planned =
         SourceFile.plan(
             source,
-            path -> {
+            (path, context) -> {
               Throwable injected = fault.get();
               if (injected instanceof IOException io) throw io;
               if (injected instanceof RuntimeException runtime) throw runtime;
@@ -394,7 +396,7 @@ final class SourceFileTest {
     SourceFile planned =
         SourceFile.plan(
             source,
-            path -> {
+            (path, context) -> {
               if (unsupported.get()) throw new UnsupportedOperationException("no-follow lost");
               return attributes(path, identity.get());
             });
@@ -415,6 +417,27 @@ final class SourceFileTest {
             () -> planned.consume(input -> fail("Must not read"), processing(source, 15)));
     assertProcessing(
         nullKeyFailure, source, 15, FailureKind.CAPABILITY, "source.identity-unavailable");
+  }
+
+  /** Rejects a context whose path is absent or disagrees with the planned source path. */
+  @Test
+  void rejectsConsumptionContextForDifferentOrAbsentPath() throws Exception {
+    Path plannedPath = directory.resolve("planned.bin");
+    Path otherPath = directory.resolve("other.bin");
+    Files.write(plannedPath, new byte[] {1});
+    Files.write(otherPath, new byte[] {2});
+    SourceFile planned = knownPlan(plannedPath);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            planned.consume(input -> fail("Must not open other path"), processing(otherPath, 16)));
+    IoContext generated =
+        IoContext.generated("Data/generated.bin", Operation.PACK)
+            .at(OperationPhase.PROCESSING, OptionalLong.of(17));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> planned.consume(input -> fail("Must not open without path"), generated));
   }
 
   /** Builds a PROCESSING source context at the normalized path with an explicit entry ordinal. */
@@ -463,7 +486,7 @@ final class SourceFileTest {
    * Supplies a known identity only to test internal validation, not to qualify Windows identity.
    */
   private static SourceFile knownPlan(Path source) throws IOException {
-    return SourceFile.plan(source, path -> attributes(path, "known-file"));
+    return SourceFile.plan(source, (path, context) -> attributes(path, "known-file"));
   }
 
   /** Adds deterministic identity to real no-follow attributes for the fault-injection seam. */

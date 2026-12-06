@@ -437,19 +437,19 @@ class Ba2PackTest {
                 options(PackOptions.Compression.STORED, false, 0),
                 generated("data/a.bin", payload)),
             OperationControl.standard());
-    assertRepackMetadataLimit(
-        withLimits(
+    PackTestSupport.assertRepackMetadataLimit(
+        PackTestSupport.withLimits(
             request(
                 temporary.resolve("fo4-rejected.ba2"),
                 options(PackOptions.Compression.STORED, false, 0),
                 new PackSource.DetectedPath(fo4Source)),
-            metadataLimit(143)),
-        withLimits(
+            PackTestSupport.metadataLimit(143)),
+        PackTestSupport.withLimits(
             request(
                 temporary.resolve("fo4-accepted.ba2"),
                 options(PackOptions.Compression.STORED, false, 0),
                 new PackSource.DetectedPath(fo4Source)),
-            metadataLimit(144)));
+            PackTestSupport.metadataLimit(144)));
 
     // Starfield v3: 36 header + 36 record + (2+10) filename = 84 per archive -> 168 total.
     Path sfSource = temporary.resolve("sf-source.ba2");
@@ -460,67 +460,24 @@ class Ba2PackTest {
                 options(PackOptions.Compression.LZ4_RAW, false, 0),
                 generated("data/a.bin", payload)),
             OperationControl.standard());
-    assertRepackMetadataLimit(
-        withLimits(
+    PackTestSupport.assertRepackMetadataLimit(
+        PackTestSupport.withLimits(
             starfieldRequest(
                 temporary.resolve("sf-rejected.ba2"),
                 options(PackOptions.Compression.LZ4_RAW, false, 0),
                 new PackSource.DetectedPath(sfSource)),
-            metadataLimit(167)),
-        withLimits(
+            PackTestSupport.metadataLimit(167)),
+        PackTestSupport.withLimits(
             starfieldRequest(
                 temporary.resolve("sf-accepted.ba2"),
                 options(PackOptions.Compression.LZ4_RAW, false, 0),
                 new PackSource.DetectedPath(sfSource)),
-            metadataLimit(168)));
-  }
-
-  /** Asserts exact maxMetadataBytes rejection and acceptance for one General BA2 repack. */
-  private static void assertRepackMetadataLimit(PackRequest rejected, PackRequest accepted)
-      throws Exception {
-    ArchiveException failure =
-        assertThrows(
-            ArchiveException.class,
-            () -> BethesdaArchives.standard().pack(rejected, OperationControl.standard()));
-    assertEquals(FailureKind.POLICY, failure.kind());
-    assertEquals("maxMetadataBytes", failure.diagnostics().getFirst().values().get("field"));
-    assertFalse(Files.exists(rejected.destination()));
-    BethesdaArchives.standard().pack(accepted, OperationControl.standard());
-    assertTrue(Files.isRegularFile(accepted.destination()));
-  }
-
-  /** Replaces only the resource limits on an otherwise configured public pack request. */
-  private static PackRequest withLimits(PackRequest base, ResourceLimits limits) {
-    return new PackRequest(
-        base.destination(),
-        base.family(),
-        base.encoding(),
-        base.compatibilityProfile(),
-        base.sources(),
-        base.targetPolicy(),
-        base.diagnosticPolicy(),
-        limits,
-        base.workerSelection(),
-        base.options(),
-        base.ddsTarget());
-  }
-
-  /** Sets only the metadata ceiling on the standard public resource limits. */
-  private static ResourceLimits metadataLimit(long metadataBytes) {
-    ResourceLimits standard = ResourceLimits.standard();
-    return new ResourceLimits(
-        standard.maxEntries(),
-        metadataBytes,
-        standard.maxDecodedBytes(),
-        standard.maxScratchBytes(),
-        standard.maxOutputs(),
-        standard.maxDiagnostics(),
-        standard.maxSecondaryFailures());
+            PackTestSupport.metadataLimit(168)));
   }
 
   /** Builds the public canonical Fallout 4 General request. */
   private static PackRequest request(Path target, PackOptions options, PackSource... sources) {
-    var standard =
+    return PackTestSupport.withOptions(
         PackRequest.standard(
             target,
             ArchiveFamily.FO4_GENERAL_BA2,
@@ -529,26 +486,15 @@ class Ba2PackTest {
                 Optional.of(Ba2Subtype.GNRL),
                 OptionalLong.empty()),
             List.of(sources),
-            Optional.empty());
-    return new PackRequest(
-        standard.destination(),
-        standard.family(),
-        standard.encoding(),
-        standard.compatibilityProfile(),
-        standard.sources(),
-        standard.targetPolicy(),
-        standard.diagnosticPolicy(),
-        standard.resourceLimits(),
-        standard.workerSelection(),
-        options,
-        standard.ddsTarget());
+            Optional.empty()),
+        options);
   }
 
   /** Builds a public Starfield General request whose selectors agree with the selected codec. */
   private static PackRequest starfieldRequest(
       Path target, PackOptions options, PackSource... sources) {
     boolean raw = options.compression() == PackOptions.Compression.LZ4_RAW;
-    var standard =
+    return PackTestSupport.withOptions(
         PackRequest.standard(
             target,
             ArchiveFamily.STARFIELD_GENERAL_BA2,
@@ -557,19 +503,8 @@ class Ba2PackTest {
                 Optional.of(Ba2Subtype.GNRL),
                 raw ? OptionalLong.of(3) : OptionalLong.empty()),
             List.of(sources),
-            Optional.empty());
-    return new PackRequest(
-        standard.destination(),
-        standard.family(),
-        standard.encoding(),
-        standard.compatibilityProfile(),
-        standard.sources(),
-        standard.targetPolicy(),
-        standard.diagnosticPolicy(),
-        standard.resourceLimits(),
-        standard.workerSelection(),
-        options,
-        standard.ddsTarget());
+            Optional.empty()),
+        options);
   }
 
   /** Supplies a fresh channel with its declared exact source length. */
