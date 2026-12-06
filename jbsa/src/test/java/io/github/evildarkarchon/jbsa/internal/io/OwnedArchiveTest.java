@@ -13,6 +13,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -189,6 +190,200 @@ final class OwnedArchiveTest {
       assertEquals(1, ((OwnedArchive) archive).codecAdmissions());
     }
     Files.delete(path);
+  }
+
+  /**
+   * Snapshots the exact wire metadata bytes billed by {@link IndexSession} across every archive
+   * family lineage and retains that count after {@link OwnedArchive#close()} zeroes the budget.
+   */
+  @Test
+  void snapshotsExactMetadataBytesAcrossAllFamiliesAndAfterClose() throws Exception {
+    byte[] payload = "metadata-check".getBytes(StandardCharsets.US_ASCII);
+    byte[] dds = bc1(4, 4, 1, 8);
+    record Fixture(Path path, PackRequest request, long expectedMetadataBytes) {}
+    List<Fixture> fixtures =
+        List.of(
+            // TES3: 12 header + 8 size/offset + 4 name-offset + 13 ("meshes\a.nif\0") + 8 hash.
+            new Fixture(
+                directory.resolve("tes3.bsa"),
+                PackRequest.standard(
+                    directory.resolve("tes3.bsa"),
+                    ArchiveFamily.TES3_BSA,
+                    ArchiveEncoding.tes3(),
+                    List.of(generated("meshes/a.nif", payload)),
+                    Optional.empty()),
+                45L),
+            // BSA 0x67: 36 header + 16 folder + (1+7) folder name + 16 file + 6 basename.
+            new Fixture(
+                directory.resolve("bsa-67.bsa"),
+                PackRequest.standard(
+                    directory.resolve("bsa-67.bsa"),
+                    ArchiveFamily.TES4_BSA,
+                    new ArchiveEncoding(
+                        Optional.of(new WireVersion(0x67)), Optional.empty(), OptionalLong.empty()),
+                    List.of(generated("meshes/a.nif", payload)),
+                    Optional.empty()),
+                82L),
+            // BSA 0x68 embedded + compressed: 82 base + (1+12) embedded name + 4 decoded size.
+            new Fixture(
+                directory.resolve("bsa-68.bsa"),
+                bsa68EmbeddedCompressedRequest(
+                    directory.resolve("bsa-68.bsa"), generated("meshes/a.nif", payload)),
+                99L),
+            // BSA 0x69: 36 header + 24 folder + (1+7) folder name + 16 file + 6 basename.
+            new Fixture(
+                directory.resolve("bsa-69.bsa"),
+                PackRequest.standard(
+                    directory.resolve("bsa-69.bsa"),
+                    ArchiveFamily.SSE_BSA,
+                    new ArchiveEncoding(
+                        Optional.of(new WireVersion(0x69)), Optional.empty(), OptionalLong.empty()),
+                    List.of(generated("meshes/a.nif", payload)),
+                    Optional.empty()),
+                90L),
+            // FO4 General BA2 v1: 24 header + 36 record + (2+10) filename ("data\a.bin").
+            new Fixture(
+                directory.resolve("gnrl-v1.ba2"),
+                PackRequest.standard(
+                    directory.resolve("gnrl-v1.ba2"),
+                    ArchiveFamily.FO4_GENERAL_BA2,
+                    new ArchiveEncoding(
+                        Optional.of(new WireVersion(1)),
+                        Optional.of(Ba2Subtype.GNRL),
+                        OptionalLong.empty()),
+                    List.of(generated("data/a.bin", payload)),
+                    Optional.empty()),
+                72L),
+            // Starfield General BA2 v3: 36 header + 36 record + (2+10) filename ("data\a.bin").
+            new Fixture(
+                directory.resolve("gnrl-v3.ba2"),
+                starfieldGeneralV3Request(
+                    directory.resolve("gnrl-v3.ba2"), generated("data/a.bin", payload)),
+                84L),
+            // FO4 DX10 BA2 v1: 24 header + 24 texture + 24 chunk + (2+14) filename.
+            new Fixture(
+                directory.resolve("dx10-v1.ba2"),
+                PackRequest.standard(
+                    directory.resolve("dx10-v1.ba2"),
+                    ArchiveFamily.FO4_DDS_BA2,
+                    new ArchiveEncoding(
+                        Optional.of(new WireVersion(1)),
+                        Optional.of(Ba2Subtype.DX10),
+                        OptionalLong.empty()),
+                    List.of(generated("textures/a.dds", dds)),
+                    Optional.of(DdsTarget.PC)),
+                88L),
+            // Starfield DX10 BA2 v3: 36 header + 24 texture + 24 chunk + (2+14) filename.
+            new Fixture(
+                directory.resolve("dx10-v3.ba2"),
+                PackRequest.standard(
+                    directory.resolve("dx10-v3.ba2"),
+                    ArchiveFamily.STARFIELD_DDS_BA2,
+                    new ArchiveEncoding(
+                        Optional.of(new WireVersion(3)),
+                        Optional.of(Ba2Subtype.DX10),
+                        OptionalLong.of(3)),
+                    List.of(generated("textures/a.dds", dds)),
+                    Optional.of(DdsTarget.PC)),
+                100L));
+
+    for (Fixture fixture : fixtures) {
+      BethesdaArchives.standard().pack(fixture.request(), OperationControl.standard());
+      OwnedArchive archive =
+          ArchiveReaders.open(
+              fixture.path(), OpenOptions.standard(), Operation.OPEN, DiagnosticPolicy.standard());
+      try {
+        assertEquals(
+            fixture.expectedMetadataBytes(),
+            archive.metadataBytes(),
+            () -> "live metadataBytes for " + fixture.path().getFileName());
+      } finally {
+        archive.close();
+      }
+      assertEquals(
+          fixture.expectedMetadataBytes(),
+          archive.metadataBytes(),
+          () -> "retained metadataBytes after close for " + fixture.path().getFileName());
+    }
+  }
+
+  /** Supplies a fresh channel with its declared exact source length. */
+  private static PackSource.GeneratedEntry generated(String name, byte[] bytes) {
+    return new PackSource.GeneratedEntry(
+        name,
+        bytes.length,
+        () -> java.nio.channels.Channels.newChannel(new java.io.ByteArrayInputStream(bytes)));
+  }
+
+  /** Builds a 0x68 BSA request with embedded names and zlib compression enabled. */
+  private static PackRequest bsa68EmbeddedCompressedRequest(Path target, PackSource source) {
+    var standard =
+        PackRequest.standard(
+            target,
+            ArchiveFamily.FO3_FNV_SKYRIM_LE_BSA,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(0x68)), Optional.empty(), OptionalLong.empty()),
+            List.of(source),
+            Optional.empty());
+    return new PackRequest(
+        standard.destination(),
+        standard.family(),
+        standard.encoding(),
+        standard.compatibilityProfile(),
+        standard.sources(),
+        standard.targetPolicy(),
+        standard.diagnosticPolicy(),
+        standard.resourceLimits(),
+        standard.workerSelection(),
+        new PackOptions(
+            List.of(),
+            PackOptions.Compression.ZLIB,
+            false,
+            new PackOptions.Splitting.UpToBytes(0),
+            new FlagSelection.Explicit(0x103),
+            FlagSelection.AUTOMATIC),
+        standard.ddsTarget());
+  }
+
+  /** Builds a Starfield v3 General BA2 request using raw LZ4 compression. */
+  private static PackRequest starfieldGeneralV3Request(Path target, PackSource source) {
+    var standard =
+        PackRequest.standard(
+            target,
+            ArchiveFamily.STARFIELD_GENERAL_BA2,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(3)), Optional.of(Ba2Subtype.GNRL), OptionalLong.of(3)),
+            List.of(source),
+            Optional.empty());
+    return new PackRequest(
+        standard.destination(),
+        standard.family(),
+        standard.encoding(),
+        standard.compatibilityProfile(),
+        standard.sources(),
+        standard.targetPolicy(),
+        standard.diagnosticPolicy(),
+        standard.resourceLimits(),
+        standard.workerSelection(),
+        new PackOptions(
+            List.of(),
+            PackOptions.Compression.LZ4_RAW,
+            false,
+            new PackOptions.Splitting.UpToBytes(0),
+            FlagSelection.AUTOMATIC,
+            FlagSelection.AUTOMATIC),
+        standard.ddsTarget());
+  }
+
+  /** Builds a minimal valid BC1 DDS payload for DX10 archive fixtures. */
+  private static byte[] bc1(int width, int height, int mips, int payloadSize) {
+    ByteBuffer source =
+        ByteBuffer.allocate(128 + payloadSize).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    source.putInt(0, 0x20534444).putInt(4, 124).putInt(8, 0x21007);
+    source.putInt(12, height).putInt(16, width).putInt(28, mips);
+    source.putInt(76, 32).putInt(80, 4).putInt(84, 0x31545844).putInt(108, 0x1000);
+    for (int i = 128; i < source.capacity(); i++) source.put(i, (byte) (i * 31));
+    return source.array();
   }
 
   /** Reads a cursor to EOF through small windows, so every chunk is served separately. */

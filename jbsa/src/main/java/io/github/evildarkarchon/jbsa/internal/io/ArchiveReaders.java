@@ -13,7 +13,7 @@ public final class ArchiveReaders {
   private ArchiveReaders() {}
 
   /** Opens an owned family index, preserving the originating mutation in all diagnostics. */
-  public static OpenArchive open(
+  public static OwnedArchive open(
       Path path, OpenOptions options, Operation operation, DiagnosticPolicy policy)
       throws IOException {
     return open(IoContext.source(path, operation), options, policy);
@@ -24,7 +24,7 @@ public final class ArchiveReaders {
    * readback opens its staged part as a destination: reading the operation's own staged output is
    * never a source read (ADR-0006).
    */
-  public static OpenArchive open(IoContext location, OpenOptions options, DiagnosticPolicy policy)
+  public static OwnedArchive open(IoContext location, OpenOptions options, DiagnosticPolicy policy)
       throws IOException {
     return OwnedArchive.load(
         location,

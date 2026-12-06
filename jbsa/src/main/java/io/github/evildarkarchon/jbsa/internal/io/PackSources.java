@@ -1,7 +1,6 @@
 package io.github.evildarkarchon.jbsa.internal.io;
 
 import io.github.evildarkarchon.jbsa.*;
-import io.github.evildarkarchon.jbsa.internal.ba2.Ba2Layout;
 import io.github.evildarkarchon.jbsa.internal.tes3.Tes3Names;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -125,7 +124,7 @@ public final class PackSources {
                 operation,
                 budget);
           } else {
-            try (OpenArchive archive =
+            try (OwnedArchive archive =
                 ArchiveReaders.open(
                     path,
                     new OpenOptions(
@@ -135,7 +134,7 @@ public final class PackSources {
               operation.assessment(archive.inspection().assessment());
               // Each closed source index releases its own memory, while parsed metadata remains
               // charged to this pack invocation even when all its entries are later overlaid.
-              budget.consumedMetadata(metadataExtent(archive.inspection()));
+              budget.consumedMetadata(archive.metadataBytes());
               for (long ordinal = 0; ordinal < archive.entryCount(); ordinal++) {
                 EntryMetadata metadata = archive.entry(ordinal).metadata();
                 if (metadata.normalizedNameIdentity().isEmpty())
@@ -221,54 +220,6 @@ public final class PackSources {
             return FileVisitResult.CONTINUE;
           }
         });
-  }
-
-  /** Counts parsed wire sections without charging payload bytes to a repack invocation. */
-  private static long metadataExtent(ArchiveInspection inspection) {
-    return switch (inspection.metadata()) {
-      case ArchiveMetadata.Tes3 value -> value.dataBaseOffset();
-      case ArchiveMetadata.VersionedBsa value ->
-          36
-              // SSE folder records include eight padding bytes absent from earlier versions.
-              + value.folderCount()
-                  * (value.encoding().wireVersion().orElseThrow().value() == 0x69 ? 24L : 16L)
-              + value.entryCount() * 16
-              + value.folderNamesLength()
-              + value.fileNamesLength()
-              + ((value.archiveFlags() & 1) != 0 ? value.folderCount() : 0)
-              + inspection.entries().stream()
-                  .mapToLong(
-                      entry ->
-                          entry.wireNames().containsKey("embedded")
-                              ? 1 + entry.wireNames().get("embedded").length()
-                              : 0)
-                  .sum()
-              + inspection.entries().stream()
-                      .filter(e -> ((EntryMetadata.VersionedBsa) e.facts()).compressed())
-                      .count()
-                  * 4;
-      case ArchiveMetadata.GeneralBa2 value ->
-          Ba2Layout.headerSize(value.encoding().wireVersion().orElseThrow().value())
-              + value.entryCount() * 36
-              + inspection.entries().stream()
-                  .mapToLong(
-                      entry ->
-                          entry.wireNames().containsKey("complete")
-                              ? 2 + entry.wireNames().get("complete").length()
-                              : 0)
-                  .sum();
-      case ArchiveMetadata.DdsBa2 value ->
-          Ba2Layout.headerSize(value.encoding().wireVersion().orElseThrow().value())
-              + inspection.entries().stream()
-                  .mapToLong(
-                      entry ->
-                          24
-                              + 24L * ((EntryMetadata.DdsBa2) entry.facts()).chunks().size()
-                              + (entry.wireNames().containsKey("complete")
-                                  ? 2 + entry.wireNames().get("complete").length()
-                                  : 0))
-                  .sum();
-    };
   }
 
   /**

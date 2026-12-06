@@ -140,6 +140,12 @@ public final class ResourceBudget implements AutoCloseable {
         semanticTotal(metadataBytes, encodedBytes, limits.maxMetadataBytes(), "maxMetadataBytes");
   }
 
+  /** Returns the cumulative encoded metadata bytes billed to this budget so far. */
+  synchronized long metadataBytes() {
+    ensureOpen();
+    return metadataBytes;
+  }
+
   /** Reserves the conservative per-entry object allowance until budget close, before allocation. */
   public synchronized void entryIndex(long count) throws ArchiveException {
     checkEntries(count);
