@@ -38,10 +38,18 @@ record Invocation(
 
   /** Outcome of CLI syntax parsing, carrying any recognized profile even on invalid syntax. */
   sealed interface Result permits Result.Parsed, Result.Invalid {
+    /** Returns the compatibility profile recognized at position zero, if any. */
+    Optional<CompatibilityProfile> profile();
+
     /** Valid parsed invocation ready for CLI execution. */
     record Parsed(Invocation invocation) implements Result {
       public Parsed {
         Objects.requireNonNull(invocation, "invocation");
+      }
+
+      @Override
+      public Optional<CompatibilityProfile> profile() {
+        return invocation.profile();
       }
     }
 

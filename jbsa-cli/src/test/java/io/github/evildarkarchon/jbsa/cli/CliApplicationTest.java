@@ -2,7 +2,6 @@ package io.github.evildarkarchon.jbsa.cli;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.evildarkarchon.jbsa.ArchiveException;
@@ -16,6 +15,7 @@ import io.github.evildarkarchon.jbsa.Failure;
 import io.github.evildarkarchon.jbsa.FailureKind;
 import io.github.evildarkarchon.jbsa.Operation;
 import io.github.evildarkarchon.jbsa.OperationPhase;
+import io.github.evildarkarchon.jbsa.cli.CliTestRunner.Result;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -31,64 +31,15 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Targeted in-process tests for Invocation.Result and CliApplication. */
+/** Targeted in-process tests for CliApplication. */
 final class CliApplicationTest {
   @TempDir Path temporary;
-
-  private record Outcome(int status, String output, String error) {}
-
-  private static Outcome invoke(Console console, String... arguments) {
-    ByteArrayOutputStream stdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream stderr = new ByteArrayOutputStream();
-    int status;
-    try (PrintStream out = new PrintStream(stdout, true, StandardCharsets.UTF_8);
-        PrintStream err = new PrintStream(stderr, true, StandardCharsets.UTF_8)) {
-      status = CliApplication.run(arguments, out, err, console);
-    }
-    return new Outcome(
-        status, stdout.toString(StandardCharsets.UTF_8), stderr.toString(StandardCharsets.UTF_8));
-  }
-
-  /**
-   * Invalid invocations return a sealed result that carries the recognized compatibility profile
-   * only when bsarch-1.0/v1 was parsed at position zero.
-   */
-  @Test
-  void invocationParseCarriesRecognizedProfileOnInvalidSyntax() {
-    Invocation.Result safeInvalid = Invocation.parse(new String[] {"pack", "source"});
-    Invocation.Result.Invalid safe = assertInstanceOf(Invocation.Result.Invalid.class, safeInvalid);
-    assertEquals(Optional.empty(), safe.profile());
-    assertFalse(safe.reason().isEmpty());
-
-    Invocation.Result unknownProfile =
-        Invocation.parse(new String[] {"--compatibility-profile=unknown/v1", "archive.bsa"});
-    Invocation.Result.Invalid unknown =
-        assertInstanceOf(Invocation.Result.Invalid.class, unknownProfile);
-    assertEquals(Optional.empty(), unknown.profile());
-
-    Invocation.Result profiledInvalid =
-        Invocation.parse(new String[] {"--compatibility-profile=bsarch-1.0/v1", "pack", "source"});
-    Invocation.Result.Invalid profiled =
-        assertInstanceOf(Invocation.Result.Invalid.class, profiledInvalid);
-    assertEquals(Optional.of(CompatibilityProfile.BSARCH_1_0_V1), profiled.profile());
-    assertFalse(profiled.reason().isEmpty());
-
-    Invocation.Result profiledOnly =
-        Invocation.parse(new String[] {"--compatibility-profile=bsarch-1.0/v1"});
-    Invocation.Result.Invalid onlyProfile =
-        assertInstanceOf(Invocation.Result.Invalid.class, profiledOnly);
-    assertEquals(Optional.of(CompatibilityProfile.BSARCH_1_0_V1), onlyProfile.profile());
-
-    Invocation.Result parsed = Invocation.parse(new String[] {"--version"});
-    Invocation.Result.Parsed ok = assertInstanceOf(Invocation.Result.Parsed.class, parsed);
-    assertEquals("version", ok.invocation().operation());
-  }
 
   /** Classpath --version falls back to "development" when no named module descriptor is present. */
   @Test
   void versionFallsBackToDevelopmentOnClassPath() {
     assertFalse(Main.class.getModule().isNamed());
-    Outcome outcome = invoke(TestConsole.detached(), "--version");
+    Result outcome = CliTestRunner.run("--version");
     assertEquals(0, outcome.status());
     assertTrue(
         outcome.output().startsWith("JBSA development"),
@@ -108,32 +59,36 @@ final class CliApplicationTest {
    */
   @Test
   void singlePlaceProfileRoutingAppliesToInvalidInvocationsAndRuntimeFailures() {
-    Outcome safeInvalid = invoke(TestConsole.detached(), "pack", "source");
+    Result safeInvalid = CliTestRunner.run("pack", "source");
     assertEquals(2, safeInvalid.status());
     assertEquals("", safeInvalid.output());
     assertTrue(safeInvalid.error().startsWith("Error: [invocation] "), safeInvalid.error());
 
-    Outcome unknownProfile =
-        invoke(TestConsole.detached(), "--compatibility-profile=unknown/v1", "missing.bsa");
+    Result unknownProfile = CliTestRunner.run("--compatibility-profile=unknown/v1", "missing.bsa");
     assertEquals(2, unknownProfile.status());
     assertEquals("", unknownProfile.output());
     assertTrue(unknownProfile.error().startsWith("Error: [invocation] "), unknownProfile.error());
 
-    Outcome profiledInvalid =
-        invoke(TestConsole.detached(), "--compatibility-profile=bsarch-1.0/v1", "pack", "source");
+    Result profiledInvalid =
+        CliTestRunner.run("--compatibility-profile=bsarch-1.0/v1", "pack", "source");
     assertEquals(2, profiledInvalid.status());
     assertTrue(
         profiledInvalid.output().startsWith("Error: [invocation] "), profiledInvalid.output());
     assertEquals("", profiledInvalid.error());
 
+    Result profiledOnly = CliTestRunner.run("--compatibility-profile=bsarch-1.0/v1");
+    assertEquals(2, profiledOnly.status());
+    assertTrue(profiledOnly.output().startsWith("Error: [invocation] "), profiledOnly.output());
+    assertEquals("", profiledOnly.error());
+
     Path missing = temporary.resolve("missing.bsa");
-    Outcome safeMissing = invoke(TestConsole.detached(), missing.toString());
+    Result safeMissing = CliTestRunner.run(missing.toString());
     assertEquals(1, safeMissing.status());
     assertEquals("", safeMissing.output());
     assertTrue(safeMissing.error().startsWith("Error: [source]"), safeMissing.error());
 
-    Outcome profiledMissing =
-        invoke(TestConsole.detached(), "--compatibility-profile=bsarch-1.0/v1", missing.toString());
+    Result profiledMissing =
+        CliTestRunner.run("--compatibility-profile=bsarch-1.0/v1", missing.toString());
     assertEquals(1, profiledMissing.status());
     assertTrue(profiledMissing.output().startsWith("Error: [source]"), profiledMissing.output());
     assertEquals("", profiledMissing.error());
@@ -183,7 +138,8 @@ final class CliApplicationTest {
 
     Path blocked = temporary.resolve("blocked.bsa");
     TestConsole unavailable = TestConsole.detached().cancellationUnavailable(true);
-    Outcome failed = invoke(unavailable, "pack", source.toString(), blocked.toString(), "-tes3");
+    Result failed =
+        CliTestRunner.run(unavailable, "pack", source.toString(), blocked.toString(), "-tes3");
     assertEquals(1, failed.status());
     assertEquals("", failed.output());
     assertEquals(
@@ -194,7 +150,7 @@ final class CliApplicationTest {
 
   /**
    * renderFailure emits Primary Failure, Secondary Failures, retained Diagnostics, and affected
-   * Artifact States including exact RESIDUAL_STAGING paths in order.
+   * Artifact States including exact RESIDUAL_STAGING paths onto the profile-selected stream.
    */
   @Test
   void renderFailureEmitsPrimarySecondaryDiagnosticsAndResidualArtifacts() {
@@ -236,11 +192,17 @@ final class CliApplicationTest {
             Optional.empty(),
             List.of(secondary));
 
-    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-    try (PrintStream stream = new PrintStream(buffer, true, StandardCharsets.UTF_8)) {
-      CliApplication.renderFailure(failure, stream);
-    }
-    String rendered = buffer.toString(StandardCharsets.UTF_8);
+    Result safe = CliTestRunner.renderFailure(failure, Optional.empty());
+    assertEquals("", safe.output());
+    assertRenderedFailure(safe.error(), residual);
+
+    Result profiled =
+        CliTestRunner.renderFailure(failure, Optional.of(CompatibilityProfile.BSARCH_1_0_V1));
+    assertEquals("", profiled.error());
+    assertRenderedFailure(profiled.output(), residual);
+  }
+
+  private static void assertRenderedFailure(String rendered, Path residual) {
     List<String> lines = rendered.lines().toList();
     assertEquals(4, lines.size(), rendered);
     assertTrue(
@@ -269,25 +231,18 @@ final class CliApplicationTest {
     Path archive = temporary.resolve("sse.bsa");
     Path extracted = Files.createDirectory(temporary.resolve("sse-out"));
 
-    Outcome packed =
-        invoke(
-            TestConsole.detached(),
-            "pack",
-            source.toString(),
-            archive.toString(),
-            "-sse",
-            "-z:lz4f");
+    Result packed =
+        CliTestRunner.run("pack", source.toString(), archive.toString(), "-sse", "-z:lz4f");
     assertEquals(0, packed.status(), packed.error());
     assertTrue(packed.output().contains("Selector: -sse"), packed.output());
     assertTrue(Files.isRegularFile(archive));
 
-    Outcome inspected = invoke(TestConsole.detached(), archive.toString(), "-list");
+    Result inspected = CliTestRunner.run(archive.toString(), "-list");
     assertEquals(0, inspected.status(), inspected.error());
     assertTrue(inspected.output().contains("Family: SSE_BSA"), inspected.output());
     assertTrue(inspected.output().contains("Codec: LZ4_FRAME"), inspected.output());
 
-    Outcome unpacked =
-        invoke(TestConsole.detached(), "unpack", archive.toString(), extracted.toString());
+    Result unpacked = CliTestRunner.run("unpack", archive.toString(), extracted.toString());
     assertEquals(0, unpacked.status(), unpacked.error());
     assertEquals(payload, Files.readString(extracted.resolve("meshes").resolve("mesh.nif")));
   }
@@ -301,9 +256,8 @@ final class CliApplicationTest {
     Files.writeString(meshes.resolve("a.nif"), "profile-payload");
     Path archive = temporary.resolve("profile.bsa");
 
-    Outcome packed =
-        invoke(
-            TestConsole.detached(),
+    Result packed =
+        CliTestRunner.run(
             "--compatibility-profile=bsarch-1.0/v1",
             "pack",
             source.toString(),

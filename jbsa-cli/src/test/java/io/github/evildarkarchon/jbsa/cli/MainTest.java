@@ -7,8 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.evildarkarchon.jbsa.CompatibilityProfile;
 import io.github.evildarkarchon.jbsa.PackOptions;
-import java.io.ByteArrayOutputStream;
-import java.io.PrintStream;
+import io.github.evildarkarchon.jbsa.cli.CliTestRunner.Result;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1406,15 +1405,7 @@ class MainTest {
 
   /** Executes the CLI in-process against BethesdaArchives.standard() with a detached console. */
   private Result run(String... arguments) {
-    ByteArrayOutputStream output = new ByteArrayOutputStream();
-    ByteArrayOutputStream error = new ByteArrayOutputStream();
-    int status;
-    try (PrintStream out = new PrintStream(output, true, StandardCharsets.UTF_8);
-        PrintStream err = new PrintStream(error, true, StandardCharsets.UTF_8)) {
-      status = CliApplication.run(arguments, out, err, TestConsole.detached());
-    }
-    return new Result(
-        status, output.toString(StandardCharsets.UTF_8), error.toString(StandardCharsets.UTF_8));
+    return CliTestRunner.run(arguments);
   }
 
   /** Launches the packaged modular entry point from the Gradle JARs and captures UTF-8 stdio. */
@@ -1472,6 +1463,4 @@ class MainTest {
   /** One committed decode-only CLI vector and its expected extracted payload suffix. */
   private record DecodeFixture(
       int version, String subtype, Path source, String entry, byte[] payload) {}
-
-  private record Result(int status, String output, String error) {}
 }
