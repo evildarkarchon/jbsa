@@ -61,15 +61,7 @@ final class CliApplication {
     Objects.requireNonNull(error, "error");
     Objects.requireNonNull(console, "console");
     Invocation.Result parsed = Invocation.parse(arguments);
-    Optional<CompatibilityProfile> profile =
-        switch (parsed) {
-          case Invocation.Result.Parsed(Invocation invocation) -> invocation.profile();
-          case Invocation.Result.Invalid(
-                  Optional<CompatibilityProfile> recognized,
-                  String ignored) ->
-              recognized;
-        };
-    PrintStream diagnostics = profile.isPresent() ? output : error;
+    PrintStream diagnostics = diagnosticsStream(parsed.profile(), output, error);
     return switch (parsed) {
       case Invocation.Result.Invalid(Optional<CompatibilityProfile> ignored, String reason) -> {
         diagnostics.println("Error: [invocation] " + reason);
@@ -80,13 +72,26 @@ final class CliApplication {
     };
   }
 
+  /** Selects the single diagnostics stream for the active compatibility profile. */
+  private static PrintStream diagnosticsStream(
+      Optional<CompatibilityProfile> profile, PrintStream output, PrintStream error) {
+    return profile.isPresent() ? output : error;
+  }
+
   /**
    * Renders a settled archive exception's primary failure, bounded secondary failures, retained
-   * diagnostics, and affected artifact states onto the diagnostics stream.
+   * diagnostics, and affected artifact states onto the profile-selected diagnostics stream.
    */
-  static void renderFailure(ArchiveException failure, PrintStream diagnostics) {
+  static void renderFailure(
+      ArchiveException failure,
+      Optional<CompatibilityProfile> profile,
+      PrintStream output,
+      PrintStream error) {
     Objects.requireNonNull(failure, "failure");
-    Objects.requireNonNull(diagnostics, "diagnostics");
+    Objects.requireNonNull(profile, "profile");
+    Objects.requireNonNull(output, "output");
+    Objects.requireNonNull(error, "error");
+    PrintStream diagnostics = diagnosticsStream(profile, output, error);
     renderFailureRecord(failure.primaryFailure(), "primary", diagnostics);
     for (Failure secondary : failure.secondaryFailures()) {
       renderFailureRecord(secondary, "secondary", diagnostics);
@@ -213,7 +218,7 @@ final class CliApplication {
               }
               renderDiagnostics(report.diagnostics(), diagnostics);
             } catch (ArchiveException failure) {
-              renderFailure(failure, diagnostics);
+              renderFailure(failure, invocation.profile(), output, error);
               return failure.kind() == FailureKind.CANCELLED ? 130 : 1;
             }
           }
@@ -222,7 +227,7 @@ final class CliApplication {
       }
       return 0;
     } catch (ArchiveException failure) {
-      renderFailure(failure, diagnostics);
+      renderFailure(failure, invocation.profile(), output, error);
       // The pinned oracle exits zero for an existing malformed archive's information error;
       // a missing or unreadable source remains an operational failure in either profile.
       if (invocation.operation().equals("inspect")

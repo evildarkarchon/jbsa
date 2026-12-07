@@ -9,6 +9,7 @@ import io.github.evildarkarchon.jbsa.ArchiveCancelledException;
 import io.github.evildarkarchon.jbsa.ArchiveException;
 import io.github.evildarkarchon.jbsa.Artifact;
 import io.github.evildarkarchon.jbsa.ArtifactState;
+import io.github.evildarkarchon.jbsa.CompatibilityProfile;
 import io.github.evildarkarchon.jbsa.Diagnostic;
 import io.github.evildarkarchon.jbsa.DiagnosticLocation;
 import io.github.evildarkarchon.jbsa.DiagnosticSeverity;
@@ -16,9 +17,9 @@ import io.github.evildarkarchon.jbsa.Failure;
 import io.github.evildarkarchon.jbsa.FailureKind;
 import io.github.evildarkarchon.jbsa.Operation;
 import io.github.evildarkarchon.jbsa.OperationPhase;
+import io.github.evildarkarchon.jbsa.cli.CliTestRunner.Result;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,8 +30,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -51,29 +52,76 @@ final class CliObservationTest {
 
   @TempDir Path temporary;
 
-  private record Outcome(int status, String output, String error) {}
-
   private record ParsedProgress(
       String operation, String phase, String metric, long completed, Long total) {}
 
-  private static Outcome invoke(Console console, String... arguments) {
+  private record TriggeredRun(Result result, TestConsole console, int triggerCount) {}
+
+  /**
+   * Runs a CLI invocation with an attached console advancing 100 ms per snapshot, executing {@code
+   * action} once (or on every matching snapshot when {@code once} is false) once stderr contains
+   * {@code marker}.
+   */
+  private static TriggeredRun runWithStderrTrigger(
+      String marker, boolean once, Consumer<TestConsole> action, String... arguments) {
     ByteArrayOutputStream stdout = new ByteArrayOutputStream();
     ByteArrayOutputStream stderr = new ByteArrayOutputStream();
-    return invokeWithBuffers(console, stdout, stderr, arguments);
+    AtomicInteger triggerCount = new AtomicInteger();
+    TestConsole console = TestConsole.attached();
+    console.onNanoTime(
+        () -> {
+          console.advanceMillis(100);
+          if ((!once || triggerCount.get() == 0)
+              && stderr.toString(StandardCharsets.UTF_8).contains(marker)) {
+            triggerCount.incrementAndGet();
+            action.accept(console);
+          }
+        });
+    Result result = CliTestRunner.runWithBuffers(console, stdout, stderr, arguments);
+    return new TriggeredRun(result, console, triggerCount.get());
   }
 
-  private static Outcome invokeWithBuffers(
-      Console console,
-      ByteArrayOutputStream stdout,
-      ByteArrayOutputStream stderr,
-      String... arguments) {
-    int status;
-    try (PrintStream out = new PrintStream(stdout, true, StandardCharsets.UTF_8);
-        PrintStream err = new PrintStream(stderr, true, StandardCharsets.UTF_8)) {
-      status = CliApplication.run(arguments, out, err, console);
-    }
-    return new Outcome(
-        status, stdout.toString(StandardCharsets.UTF_8), stderr.toString(StandardCharsets.UTF_8));
+  private static TriggeredRun runCancellingOnStderr(String marker, String... arguments) {
+    return runWithStderrTrigger(
+        marker, true, console -> assertTrue(console.triggerCtrlC()), arguments);
+  }
+
+  private static TriggeredRun runRepeatedCtrlCOnStderr(
+      String marker, int deliveriesPerMatch, String... arguments) {
+    AtomicInteger deliveries = new AtomicInteger();
+    TriggeredRun run =
+        runWithStderrTrigger(
+            marker,
+            false,
+            console -> {
+              for (int i = 0; i < deliveriesPerMatch; i++) {
+                assertTrue(console.triggerCtrlC());
+                deliveries.incrementAndGet();
+              }
+            },
+            arguments);
+    return new TriggeredRun(run.result(), run.console(), deliveries.get());
+  }
+
+  private static TriggeredRun runThrowingOnStderr(
+      String marker, String errorMessage, String... arguments) {
+    return runWithStderrTrigger(
+        marker,
+        true,
+        ignored -> {
+          throw new IllegalStateException(errorMessage);
+        },
+        arguments);
+  }
+
+  private static void assertRegistrationClosed(TestConsole console) {
+    assertRegistrationClosed(console, 1);
+  }
+
+  private static void assertRegistrationClosed(TestConsole console, int expectedCount) {
+    assertEquals(expectedCount, console.registrationCount());
+    assertEquals(expectedCount, console.closeCount());
+    assertFalse(console.hasActiveRegistration());
   }
 
   private Path createMultiFileSource(String directoryName, int fileCount) throws IOException {
@@ -90,8 +138,7 @@ final class CliObservationTest {
 
   private Path packTes3Archive(String archiveName, Path source) {
     Path archive = temporary.resolve(archiveName);
-    Outcome packed =
-        invoke(TestConsole.detached(), "pack", source.toString(), archive.toString(), "-tes3");
+    Result packed = CliTestRunner.run("pack", source.toString(), archive.toString(), "-tes3");
     assertEquals(0, packed.status(), packed.error());
     return archive;
   }
@@ -169,8 +216,8 @@ final class CliObservationTest {
           }
         });
 
-    Outcome coalesced =
-        invoke(
+    Result coalesced =
+        CliTestRunner.run(
             coalescingConsole,
             "pack",
             source.toString(),
@@ -227,8 +274,8 @@ final class CliObservationTest {
     Path uncoalescedArchive = temporary.resolve("uncoalesced.bsa");
     TestConsole uncoalescedConsole = TestConsole.attached();
     uncoalescedConsole.onNanoTime(() -> uncoalescedConsole.advanceMillis(100));
-    Outcome uncoalesced =
-        invoke(
+    Result uncoalesced =
+        CliTestRunner.run(
             uncoalescedConsole,
             "pack",
             source.toString(),
@@ -275,8 +322,9 @@ final class CliObservationTest {
           }
         });
 
-    Outcome coalesced =
-        invoke(coalescingConsole, "unpack", archive.toString(), coalescedOut.toString(), "-mt:no");
+    Result coalesced =
+        CliTestRunner.run(
+            coalescingConsole, "unpack", archive.toString(), coalescedOut.toString(), "-mt:no");
     assertEquals(0, coalesced.status(), coalesced.error());
     assertFalse(coalesced.output().contains("Progress:"), coalesced.output());
     assertTrue(coalesced.output().contains("Published entries: 3"), coalesced.output());
@@ -317,8 +365,8 @@ final class CliObservationTest {
     Path uncoalescedOut = Files.createDirectory(temporary.resolve("unpack-uncoalesced"));
     TestConsole uncoalescedConsole = TestConsole.attached();
     uncoalescedConsole.onNanoTime(() -> uncoalescedConsole.advanceMillis(100));
-    Outcome uncoalesced =
-        invoke(
+    Result uncoalesced =
+        CliTestRunner.run(
             uncoalescedConsole, "unpack", archive.toString(), uncoalescedOut.toString(), "-mt:no");
     assertEquals(0, uncoalesced.status(), uncoalesced.error());
     assertFalse(uncoalesced.output().contains("Progress:"), uncoalesced.output());
@@ -347,16 +395,16 @@ final class CliObservationTest {
 
     TestConsole attached = TestConsole.attached();
     attached.onNanoTime(() -> attached.advanceMillis(100));
-    Outcome packBaseline =
-        invoke(attached, "pack", source.toString(), targetArchive.toString(), "-tes3");
+    Result packBaseline =
+        CliTestRunner.run(attached, "pack", source.toString(), targetArchive.toString(), "-tes3");
     assertEquals(0, packBaseline.status(), packBaseline.error());
     assertFalse(packBaseline.error().isEmpty());
     byte[] baselineArchiveBytes = Files.readAllBytes(targetArchive);
 
     Files.delete(targetArchive);
     TestConsole attachedNoProgress = TestConsole.attached();
-    Outcome packNoProgress =
-        invoke(
+    Result packNoProgress =
+        CliTestRunner.run(
             attachedNoProgress,
             "pack",
             source.toString(),
@@ -371,8 +419,8 @@ final class CliObservationTest {
 
     Files.delete(targetArchive);
     TestConsole detached = TestConsole.detached();
-    Outcome packDetached =
-        invoke(detached, "pack", source.toString(), targetArchive.toString(), "-tes3");
+    Result packDetached =
+        CliTestRunner.run(detached, "pack", source.toString(), targetArchive.toString(), "-tes3");
     assertEquals(0, packDetached.status(), packDetached.error());
     assertEquals("", packDetached.error());
     assertEquals(0, detached.nanoTimeCount());
@@ -383,8 +431,8 @@ final class CliObservationTest {
     Path unpackDir = Files.createDirectory(temporary.resolve("suppress-unpack"));
     TestConsole unpackAttached = TestConsole.attached();
     unpackAttached.onNanoTime(() -> unpackAttached.advanceMillis(100));
-    Outcome unpackBaseline =
-        invoke(unpackAttached, "unpack", targetArchive.toString(), unpackDir.toString());
+    Result unpackBaseline =
+        CliTestRunner.run(unpackAttached, "unpack", targetArchive.toString(), unpackDir.toString());
     assertEquals(0, unpackBaseline.status(), unpackBaseline.error());
     assertFalse(unpackBaseline.error().isEmpty());
     byte[] baselineEntry1 = Files.readAllBytes(unpackDir.resolve("meshes").resolve("item1.nif"));
@@ -393,8 +441,8 @@ final class CliObservationTest {
 
     clearDirectory(unpackDir);
     TestConsole unpackNoProgressConsole = TestConsole.attached();
-    Outcome unpackNoProgress =
-        invoke(
+    Result unpackNoProgress =
+        CliTestRunner.run(
             unpackNoProgressConsole,
             "unpack",
             targetArchive.toString(),
@@ -413,8 +461,9 @@ final class CliObservationTest {
 
     clearDirectory(unpackDir);
     TestConsole unpackDetachedConsole = TestConsole.detached();
-    Outcome unpackDetached =
-        invoke(unpackDetachedConsole, "unpack", targetArchive.toString(), unpackDir.toString());
+    Result unpackDetached =
+        CliTestRunner.run(
+            unpackDetachedConsole, "unpack", targetArchive.toString(), unpackDir.toString());
     assertEquals(0, unpackDetached.status(), unpackDetached.error());
     assertEquals("", unpackDetached.error());
     assertEquals(0, unpackDetachedConsole.nanoTimeCount());
@@ -459,77 +508,43 @@ final class CliObservationTest {
     // Safe default pack: cancel during PROCESSING before Publication Commit.
     Path packOutDir = Files.createDirectory(temporary.resolve("cancel-pack-out"));
     Path packTarget = packOutDir.resolve("cancelled.bsa");
-    ByteArrayOutputStream packStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream packStderr = new ByteArrayOutputStream();
-    AtomicBoolean packTriggered = new AtomicBoolean();
-    TestConsole packConsole = TestConsole.attached();
-    packConsole.onNanoTime(
-        () -> {
-          packConsole.advanceMillis(100);
-          if (!packTriggered.get()
-              && packStderr.toString(StandardCharsets.UTF_8).contains("phase=PROCESSING")) {
-            assertTrue(packConsole.triggerCtrlC());
-            packTriggered.set(true);
-          }
-        });
-    Outcome packCancelled =
-        invokeWithBuffers(
-            packConsole,
-            packStdout,
-            packStderr,
+    TriggeredRun packRun =
+        runCancellingOnStderr(
+            "phase=PROCESSING",
             "pack",
             source.toString(),
             packTarget.toString(),
             "-tes3",
             "-mt:no");
-    assertTrue(packTriggered.get(), "Expected Ctrl+C trigger during pack PROCESSING");
+    assertEquals(1, packRun.triggerCount(), "Expected Ctrl+C trigger during pack PROCESSING");
+    Result packCancelled = packRun.result();
     assertEquals(130, packCancelled.status(), packCancelled.error());
     assertEquals("", packCancelled.output());
     assertTrue(
         packCancelled.error().contains("Error: [cancelled] role=primary"), packCancelled.error());
     assertTrue(Files.notExists(packTarget));
     assertEquals(List.of(), directoryEntries(packOutDir));
-    assertEquals(1, packConsole.registrationCount());
-    assertEquals(1, packConsole.closeCount());
-    assertFalse(packConsole.hasActiveRegistration());
+    assertRegistrationClosed(packRun.console());
 
     // Safe default unpack: cancel at PROCESSING entry before entry 0 commits.
     Path archive = packTes3Archive("cancel-unpack-source.bsa", source);
     Path unpackDir = Files.createDirectory(temporary.resolve("cancel-unpack-out"));
-    ByteArrayOutputStream unpackStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream unpackStderr = new ByteArrayOutputStream();
-    AtomicBoolean unpackTriggered = new AtomicBoolean();
-    TestConsole unpackConsole = TestConsole.attached();
-    unpackConsole.onNanoTime(
-        () -> {
-          unpackConsole.advanceMillis(100);
-          if (!unpackTriggered.get()
-              && unpackStderr
-                  .toString(StandardCharsets.UTF_8)
-                  .contains("phase=PROCESSING metric=ENTRIES completed=0")) {
-            assertTrue(unpackConsole.triggerCtrlC());
-            unpackTriggered.set(true);
-          }
-        });
-    Outcome unpackCancelled =
-        invokeWithBuffers(
-            unpackConsole,
-            unpackStdout,
-            unpackStderr,
+    TriggeredRun unpackRun =
+        runCancellingOnStderr(
+            "phase=PROCESSING metric=ENTRIES completed=0",
             "unpack",
             archive.toString(),
             unpackDir.toString(),
             "-mt:no");
-    assertTrue(unpackTriggered.get(), "Expected Ctrl+C trigger during unpack PROCESSING");
+    assertEquals(1, unpackRun.triggerCount(), "Expected Ctrl+C trigger during unpack PROCESSING");
+    Result unpackCancelled = unpackRun.result();
     assertEquals(130, unpackCancelled.status(), unpackCancelled.error());
     assertEquals("", unpackCancelled.output());
     assertTrue(
         unpackCancelled.error().contains("Error: [cancelled] role=primary"),
         unpackCancelled.error());
     assertEquals(List.of(), directoryEntries(unpackDir));
-    assertEquals(1, unpackConsole.registrationCount());
-    assertEquals(1, unpackConsole.closeCount());
-    assertFalse(unpackConsole.hasActiveRegistration());
+    assertRegistrationClosed(unpackRun.console());
 
     // Compatibility profile bsarch-1.0/v1: pre-commit cancellation before GetACP routes the
     // structured cancellation record to stdout and keeps stderr empty (portable across OSes).
@@ -537,8 +552,8 @@ final class CliObservationTest {
     Path profilePackTarget = profilePackOutDir.resolve("profile-cancelled.bsa");
     TestConsole profilePackConsole = TestConsole.detached();
     profilePackConsole.onRegister(() -> assertTrue(profilePackConsole.triggerCtrlC()));
-    Outcome profilePackCancelled =
-        invoke(
+    Result profilePackCancelled =
+        CliTestRunner.run(
             profilePackConsole,
             "--compatibility-profile=bsarch-1.0/v1",
             "pack",
@@ -552,15 +567,13 @@ final class CliObservationTest {
     assertEquals("", profilePackCancelled.error());
     assertTrue(Files.notExists(profilePackTarget));
     assertEquals(List.of(), directoryEntries(profilePackOutDir));
-    assertEquals(1, profilePackConsole.registrationCount());
-    assertEquals(1, profilePackConsole.closeCount());
-    assertFalse(profilePackConsole.hasActiveRegistration());
+    assertRegistrationClosed(profilePackConsole);
 
     Path profileUnpackDir = Files.createDirectory(temporary.resolve("cancel-profile-unpack-out"));
     TestConsole profileUnpackConsole = TestConsole.detached();
     profileUnpackConsole.onRegister(() -> assertTrue(profileUnpackConsole.triggerCtrlC()));
-    Outcome profileUnpackCancelled =
-        invoke(
+    Result profileUnpackCancelled =
+        CliTestRunner.run(
             profileUnpackConsole,
             "--compatibility-profile=bsarch-1.0/v1",
             "unpack",
@@ -572,9 +585,7 @@ final class CliObservationTest {
         profileUnpackCancelled.output());
     assertEquals("", profileUnpackCancelled.error());
     assertEquals(List.of(), directoryEntries(profileUnpackDir));
-    assertEquals(1, profileUnpackConsole.registrationCount());
-    assertEquals(1, profileUnpackConsole.closeCount());
-    assertFalse(profileUnpackConsole.hasActiveRegistration());
+    assertRegistrationClosed(profileUnpackConsole);
   }
 
   // The compatibility profile reads the Windows active ANSI code page (GetACP).
@@ -586,31 +597,17 @@ final class CliObservationTest {
     Path packOutDir = Files.createDirectory(temporary.resolve("profile-cancel-mid-pack"));
     Path packTarget = packOutDir.resolve("mid.bsa");
 
-    ByteArrayOutputStream packStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream packStderr = new ByteArrayOutputStream();
-    AtomicBoolean packTriggered = new AtomicBoolean();
-    TestConsole packConsole = TestConsole.attached();
-    packConsole.onNanoTime(
-        () -> {
-          packConsole.advanceMillis(100);
-          if (!packTriggered.get()
-              && packStderr.toString(StandardCharsets.UTF_8).contains("phase=PROCESSING")) {
-            assertTrue(packConsole.triggerCtrlC());
-            packTriggered.set(true);
-          }
-        });
-    Outcome packCancelled =
-        invokeWithBuffers(
-            packConsole,
-            packStdout,
-            packStderr,
+    TriggeredRun packRun =
+        runCancellingOnStderr(
+            "phase=PROCESSING",
             "--compatibility-profile=bsarch-1.0/v1",
             "pack",
             source.toString(),
             packTarget.toString(),
             "-tes3",
             "-mt:no");
-    assertTrue(packTriggered.get());
+    assertEquals(1, packRun.triggerCount());
+    Result packCancelled = packRun.result();
     assertEquals(130, packCancelled.status(), packCancelled.output() + packCancelled.error());
     assertTrue(
         packCancelled.output().contains("Error: [cancelled] role=primary"), packCancelled.output());
@@ -618,38 +615,20 @@ final class CliObservationTest {
     assertTrue(packCancelled.error().contains("Progress: operation=PACK"), packCancelled.error());
     assertFalse(packCancelled.error().contains("Error:"), packCancelled.error());
     assertEquals(List.of(), directoryEntries(packOutDir));
-    assertEquals(1, packConsole.registrationCount());
-    assertEquals(1, packConsole.closeCount());
-    assertFalse(packConsole.hasActiveRegistration());
+    assertRegistrationClosed(packRun.console());
 
     Path archive = packTes3Archive("profile-cancel-mid.bsa", source);
     Path unpackDir = Files.createDirectory(temporary.resolve("profile-cancel-mid-unpack"));
-    ByteArrayOutputStream unpackStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream unpackStderr = new ByteArrayOutputStream();
-    AtomicBoolean unpackTriggered = new AtomicBoolean();
-    TestConsole unpackConsole = TestConsole.attached();
-    unpackConsole.onNanoTime(
-        () -> {
-          unpackConsole.advanceMillis(100);
-          if (!unpackTriggered.get()
-              && unpackStderr
-                  .toString(StandardCharsets.UTF_8)
-                  .contains("phase=PROCESSING metric=ENTRIES completed=0")) {
-            assertTrue(unpackConsole.triggerCtrlC());
-            unpackTriggered.set(true);
-          }
-        });
-    Outcome unpackCancelled =
-        invokeWithBuffers(
-            unpackConsole,
-            unpackStdout,
-            unpackStderr,
+    TriggeredRun unpackRun =
+        runCancellingOnStderr(
+            "phase=PROCESSING metric=ENTRIES completed=0",
             "--compatibility-profile=bsarch-1.0/v1",
             "unpack",
             archive.toString(),
             unpackDir.toString(),
             "-mt:no");
-    assertTrue(unpackTriggered.get());
+    assertEquals(1, unpackRun.triggerCount());
+    Result unpackCancelled = unpackRun.result();
     assertEquals(130, unpackCancelled.status(), unpackCancelled.output() + unpackCancelled.error());
     assertTrue(
         unpackCancelled.output().contains("Error: [cancelled] role=primary"),
@@ -659,9 +638,7 @@ final class CliObservationTest {
         unpackCancelled.error().contains("Progress: operation=EXTRACT"), unpackCancelled.error());
     assertFalse(unpackCancelled.error().contains("Error:"), unpackCancelled.error());
     assertEquals(List.of(), directoryEntries(unpackDir));
-    assertEquals(1, unpackConsole.registrationCount());
-    assertEquals(1, unpackConsole.closeCount());
-    assertFalse(unpackConsole.hasActiveRegistration());
+    assertRegistrationClosed(unpackRun.console());
   }
 
   /**
@@ -675,78 +652,44 @@ final class CliObservationTest {
     Path packOutDir = Files.createDirectory(temporary.resolve("repeat-ctrlc-pack"));
     Path packTarget = packOutDir.resolve("repeat.bsa");
 
-    ByteArrayOutputStream packStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream packStderr = new ByteArrayOutputStream();
-    AtomicInteger packSignals = new AtomicInteger();
-    TestConsole packConsole = TestConsole.attached();
-    packConsole.onNanoTime(
-        () -> {
-          packConsole.advanceMillis(100);
-          if (packStderr.toString(StandardCharsets.UTF_8).contains("phase=PROCESSING")) {
-            for (int i = 0; i < 3; i++) {
-              assertTrue(packConsole.triggerCtrlC());
-              packSignals.incrementAndGet();
-            }
-          }
-        });
-    Outcome packOutcome =
-        invokeWithBuffers(
-            packConsole,
-            packStdout,
-            packStderr,
+    TriggeredRun packRun =
+        runRepeatedCtrlCOnStderr(
+            "phase=PROCESSING",
+            3,
             "pack",
             source.toString(),
             packTarget.toString(),
             "-tes3",
             "-mt:no");
-    assertTrue(packSignals.get() >= 3, "Expected repeated Ctrl+C deliveries");
+    assertTrue(packRun.triggerCount() >= 3, "Expected repeated Ctrl+C deliveries");
+    Result packOutcome = packRun.result();
     assertEquals(130, packOutcome.status(), packOutcome.error());
     assertEquals("", packOutcome.output());
     long packCancelledLines =
         packOutcome.error().lines().filter(l -> l.startsWith("Error: [cancelled]")).count();
     assertEquals(1L, packCancelledLines, packOutcome.error());
     assertEquals(List.of(), directoryEntries(packOutDir));
-    assertEquals(1, packConsole.registrationCount());
-    assertEquals(1, packConsole.closeCount());
-    assertFalse(packConsole.hasActiveRegistration());
+    assertRegistrationClosed(packRun.console());
 
     Path archive = packTes3Archive("repeat-ctrlc.bsa", source);
     Path unpackDir = Files.createDirectory(temporary.resolve("repeat-ctrlc-unpack"));
-    ByteArrayOutputStream unpackStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream unpackStderr = new ByteArrayOutputStream();
-    AtomicInteger unpackSignals = new AtomicInteger();
-    TestConsole unpackConsole = TestConsole.attached();
-    unpackConsole.onNanoTime(
-        () -> {
-          unpackConsole.advanceMillis(100);
-          if (unpackStderr
-              .toString(StandardCharsets.UTF_8)
-              .contains("phase=PROCESSING metric=ENTRIES completed=0")) {
-            for (int i = 0; i < 3; i++) {
-              assertTrue(unpackConsole.triggerCtrlC());
-              unpackSignals.incrementAndGet();
-            }
-          }
-        });
-    Outcome unpackOutcome =
-        invokeWithBuffers(
-            unpackConsole,
-            unpackStdout,
-            unpackStderr,
+    TriggeredRun unpackRun =
+        runRepeatedCtrlCOnStderr(
+            "phase=PROCESSING metric=ENTRIES completed=0",
+            3,
             "unpack",
             archive.toString(),
             unpackDir.toString(),
             "-mt:no");
-    assertTrue(unpackSignals.get() >= 3, "Expected repeated Ctrl+C deliveries");
+    assertTrue(unpackRun.triggerCount() >= 3, "Expected repeated Ctrl+C deliveries");
+    Result unpackOutcome = unpackRun.result();
     assertEquals(130, unpackOutcome.status(), unpackOutcome.error());
     assertEquals("", unpackOutcome.output());
     long unpackCancelledLines =
         unpackOutcome.error().lines().filter(l -> l.startsWith("Error: [cancelled]")).count();
     assertEquals(1L, unpackCancelledLines, unpackOutcome.error());
     assertEquals(List.of(), directoryEntries(unpackDir));
-    assertEquals(1, unpackConsole.registrationCount());
-    assertEquals(1, unpackConsole.closeCount());
-    assertFalse(unpackConsole.hasActiveRegistration());
+    assertRegistrationClosed(unpackRun.console());
   }
 
   /**
@@ -758,68 +701,29 @@ final class CliObservationTest {
     Path source = createMultiFileSource("late-cancel-src", 3);
     Path packTarget = temporary.resolve("late-cancel.bsa");
 
-    ByteArrayOutputStream packStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream packStderr = new ByteArrayOutputStream();
-    AtomicBoolean packLateTriggered = new AtomicBoolean();
-    TestConsole packConsole = TestConsole.attached();
-    packConsole.onNanoTime(
-        () -> {
-          packConsole.advanceMillis(100);
-          if (!packLateTriggered.get()
-              && packStderr.toString(StandardCharsets.UTF_8).contains("phase=CLEANUP")) {
-            assertTrue(packConsole.triggerCtrlC());
-            packLateTriggered.set(true);
-          }
-        });
-    Outcome packOutcome =
-        invokeWithBuffers(
-            packConsole,
-            packStdout,
-            packStderr,
-            "pack",
-            source.toString(),
-            packTarget.toString(),
-            "-tes3");
-    assertTrue(packLateTriggered.get(), "Expected late Ctrl+C trigger during pack CLEANUP");
+    TriggeredRun packRun =
+        runCancellingOnStderr(
+            "phase=CLEANUP", "pack", source.toString(), packTarget.toString(), "-tes3");
+    assertEquals(1, packRun.triggerCount(), "Expected late Ctrl+C trigger during pack CLEANUP");
+    Result packOutcome = packRun.result();
     assertEquals(0, packOutcome.status(), packOutcome.error());
     assertTrue(packOutcome.output().contains("Archive part: "), packOutcome.output());
     assertFalse(packOutcome.error().contains("Error:"), packOutcome.error());
     assertTrue(Files.isRegularFile(packTarget));
-    assertEquals(1, packConsole.registrationCount());
-    assertEquals(1, packConsole.closeCount());
-    assertFalse(packConsole.hasActiveRegistration());
+    assertRegistrationClosed(packRun.console());
 
     Path unpackDir = Files.createDirectory(temporary.resolve("late-cancel-unpack"));
-    ByteArrayOutputStream unpackStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream unpackStderr = new ByteArrayOutputStream();
-    AtomicBoolean unpackLateTriggered = new AtomicBoolean();
-    TestConsole unpackConsole = TestConsole.attached();
-    unpackConsole.onNanoTime(
-        () -> {
-          unpackConsole.advanceMillis(100);
-          if (!unpackLateTriggered.get()
-              && unpackStderr.toString(StandardCharsets.UTF_8).contains("phase=CLEANUP")) {
-            assertTrue(unpackConsole.triggerCtrlC());
-            unpackLateTriggered.set(true);
-          }
-        });
-    Outcome unpackOutcome =
-        invokeWithBuffers(
-            unpackConsole,
-            unpackStdout,
-            unpackStderr,
-            "unpack",
-            packTarget.toString(),
-            unpackDir.toString());
-    assertTrue(unpackLateTriggered.get(), "Expected late Ctrl+C trigger during unpack CLEANUP");
+    TriggeredRun unpackRun =
+        runCancellingOnStderr(
+            "phase=CLEANUP", "unpack", packTarget.toString(), unpackDir.toString());
+    assertEquals(1, unpackRun.triggerCount(), "Expected late Ctrl+C trigger during unpack CLEANUP");
+    Result unpackOutcome = unpackRun.result();
     assertEquals(0, unpackOutcome.status(), unpackOutcome.error());
     assertTrue(unpackOutcome.output().contains("Published entries: 3"), unpackOutcome.output());
     assertFalse(unpackOutcome.error().contains("Error:"), unpackOutcome.error());
     assertTrue(Files.isRegularFile(unpackDir.resolve("meshes").resolve("item1.nif")));
     assertTrue(Files.isRegularFile(unpackDir.resolve("meshes").resolve("item3.nif")));
-    assertEquals(1, unpackConsole.registrationCount());
-    assertEquals(1, unpackConsole.closeCount());
-    assertFalse(unpackConsole.hasActiveRegistration());
+    assertRegistrationClosed(unpackRun.console());
   }
 
   /**
@@ -834,62 +738,53 @@ final class CliObservationTest {
     TestConsole console = TestConsole.detached();
 
     // 1. pack success (exit 0)
-    Outcome packSuccess = invoke(console, "pack", source.toString(), archive.toString(), "-tes3");
+    Result packSuccess =
+        CliTestRunner.run(console, "pack", source.toString(), archive.toString(), "-tes3");
     assertEquals(0, packSuccess.status(), packSuccess.error());
-    assertEquals(1, console.registrationCount());
-    assertEquals(1, console.closeCount());
-    assertFalse(console.hasActiveRegistration());
+    assertRegistrationClosed(console, 1);
 
     // 2. pack failure (target already exists without --replace -> exit 1)
-    Outcome packFailure = invoke(console, "pack", source.toString(), archive.toString(), "-tes3");
+    Result packFailure =
+        CliTestRunner.run(console, "pack", source.toString(), archive.toString(), "-tes3");
     assertEquals(1, packFailure.status(), packFailure.error());
-    assertEquals(2, console.registrationCount());
-    assertEquals(2, console.closeCount());
-    assertFalse(console.hasActiveRegistration());
+    assertRegistrationClosed(console, 2);
 
     // 3. pack cancellation (exit 130)
     console.onRegister(() -> assertTrue(console.triggerCtrlC()));
-    Outcome packCancelled =
-        invoke(
+    Result packCancelled =
+        CliTestRunner.run(
             console,
             "pack",
             source.toString(),
             temporary.resolve("lifecycle-cancelled.bsa").toString(),
             "-tes3");
     assertEquals(130, packCancelled.status(), packCancelled.error());
-    assertEquals(3, console.registrationCount());
-    assertEquals(3, console.closeCount());
-    assertFalse(console.hasActiveRegistration());
+    assertRegistrationClosed(console, 3);
     console.onRegister(null);
 
     // 4. unpack success (exit 0)
-    Outcome unpackSuccess = invoke(console, "unpack", archive.toString(), unpackDir.toString());
+    Result unpackSuccess =
+        CliTestRunner.run(console, "unpack", archive.toString(), unpackDir.toString());
     assertEquals(0, unpackSuccess.status(), unpackSuccess.error());
-    assertEquals(4, console.registrationCount());
-    assertEquals(4, console.closeCount());
-    assertFalse(console.hasActiveRegistration());
+    assertRegistrationClosed(console, 4);
 
     // 5. unpack failure (missing archive into existing directory -> exit 1)
-    Outcome unpackFailure =
-        invoke(
+    Result unpackFailure =
+        CliTestRunner.run(
             console,
             "unpack",
             temporary.resolve("missing-lifecycle.bsa").toString(),
             unpackDir.toString());
     assertEquals(1, unpackFailure.status(), unpackFailure.error());
-    assertEquals(5, console.registrationCount());
-    assertEquals(5, console.closeCount());
-    assertFalse(console.hasActiveRegistration());
+    assertRegistrationClosed(console, 5);
 
     // 6. unpack cancellation (exit 130)
     Path unpackCancelDir = Files.createDirectory(temporary.resolve("lifecycle-unpack-cancel"));
     console.onRegister(() -> assertTrue(console.triggerCtrlC()));
-    Outcome unpackCancelled =
-        invoke(console, "unpack", archive.toString(), unpackCancelDir.toString());
+    Result unpackCancelled =
+        CliTestRunner.run(console, "unpack", archive.toString(), unpackCancelDir.toString());
     assertEquals(130, unpackCancelled.status(), unpackCancelled.error());
-    assertEquals(6, console.registrationCount());
-    assertEquals(6, console.closeCount());
-    assertFalse(console.hasActiveRegistration());
+    assertRegistrationClosed(console, 6);
   }
 
   /**
@@ -907,8 +802,8 @@ final class CliObservationTest {
 
     // Safe default pack (even with --replace and a missing source, capability fails first).
     TestConsole safePackConsole = TestConsole.attached().cancellationUnavailable(true);
-    Outcome safePack =
-        invoke(
+    Result safePack =
+        CliTestRunner.run(
             safePackConsole,
             "pack",
             missingSource.toString(),
@@ -920,14 +815,13 @@ final class CliObservationTest {
     assertEquals(
         "Error: [capability] operation=pack console.ctrl-c=unavailable", safePack.error().trim());
     assertArrayEquals(originalTargetBytes, Files.readAllBytes(existingPackTarget));
-    assertEquals(0, safePackConsole.registrationCount());
-    assertEquals(0, safePackConsole.closeCount());
+    assertRegistrationClosed(safePackConsole, 0);
     assertEquals(0, safePackConsole.nanoTimeCount());
 
     // bsarch-1.0/v1 pack (fails before jbsa or GetACP; routes capability error to stdout).
     TestConsole profilePackConsole = TestConsole.attached().cancellationUnavailable(true);
-    Outcome profilePack =
-        invoke(
+    Result profilePack =
+        CliTestRunner.run(
             profilePackConsole,
             "--compatibility-profile=bsarch-1.0/v1",
             "pack",
@@ -940,8 +834,7 @@ final class CliObservationTest {
         profilePack.output().trim());
     assertEquals("", profilePack.error());
     assertArrayEquals(originalTargetBytes, Files.readAllBytes(existingPackTarget));
-    assertEquals(0, profilePackConsole.registrationCount());
-    assertEquals(0, profilePackConsole.closeCount());
+    assertRegistrationClosed(profilePackConsole, 0);
     assertEquals(0, profilePackConsole.nanoTimeCount());
 
     // Existing unpack destination with a sentinel file that must remain untouched.
@@ -953,8 +846,8 @@ final class CliObservationTest {
 
     // Safe default unpack.
     TestConsole safeUnpackConsole = TestConsole.attached().cancellationUnavailable(true);
-    Outcome safeUnpack =
-        invoke(
+    Result safeUnpack =
+        CliTestRunner.run(
             safeUnpackConsole,
             "unpack",
             missingArchive.toString(),
@@ -967,14 +860,13 @@ final class CliObservationTest {
         safeUnpack.error().trim());
     assertEquals(List.of(sentinelFile), directoryEntries(unpackDest));
     assertArrayEquals(sentinelBytes, Files.readAllBytes(sentinelFile));
-    assertEquals(0, safeUnpackConsole.registrationCount());
-    assertEquals(0, safeUnpackConsole.closeCount());
+    assertRegistrationClosed(safeUnpackConsole, 0);
     assertEquals(0, safeUnpackConsole.nanoTimeCount());
 
     // bsarch-1.0/v1 unpack (fails before jbsa or GetACP; routes capability error to stdout).
     TestConsole profileUnpackConsole = TestConsole.attached().cancellationUnavailable(true);
-    Outcome profileUnpack =
-        invoke(
+    Result profileUnpack =
+        CliTestRunner.run(
             profileUnpackConsole,
             "--compatibility-profile=bsarch-1.0/v1",
             "unpack",
@@ -987,8 +879,7 @@ final class CliObservationTest {
     assertEquals("", profileUnpack.error());
     assertEquals(List.of(sentinelFile), directoryEntries(unpackDest));
     assertArrayEquals(sentinelBytes, Files.readAllBytes(sentinelFile));
-    assertEquals(0, profileUnpackConsole.registrationCount());
-    assertEquals(0, profileUnpackConsole.closeCount());
+    assertRegistrationClosed(profileUnpackConsole, 0);
     assertEquals(0, profileUnpackConsole.nanoTimeCount());
   }
 
@@ -1007,35 +898,20 @@ final class CliObservationTest {
     Files.write(existingTarget, existingBytes);
 
     // 1. Real Secondary Failure on pack.
-    ByteArrayOutputStream packStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream packStderr = new ByteArrayOutputStream();
-    AtomicBoolean packThrew = new AtomicBoolean();
-    TestConsole packConsole = TestConsole.attached();
-    packConsole.onNanoTime(
-        () -> {
-          packConsole.advanceMillis(100);
-          if (!packThrew.get()
-              && packStderr.toString(StandardCharsets.UTF_8).contains("phase=CLEANUP")) {
-            packThrew.set(true);
-            throw new IllegalStateException("simulated-pack-cleanup-observer-boom");
-          }
-        });
-    Outcome packOutcome =
-        invokeWithBuffers(
-            packConsole,
-            packStdout,
-            packStderr,
+    TriggeredRun packRun =
+        runThrowingOnStderr(
+            "phase=CLEANUP",
+            "simulated-pack-cleanup-observer-boom",
             "pack",
             source.toString(),
             existingTarget.toString(),
             "-tes3");
-    assertTrue(packThrew.get(), "Expected observer clock failure during pack CLEANUP");
+    assertEquals(1, packRun.triggerCount(), "Expected observer clock failure during pack CLEANUP");
+    Result packOutcome = packRun.result();
     assertEquals(1, packOutcome.status());
     assertEquals("", packOutcome.output());
     assertArrayEquals(existingBytes, Files.readAllBytes(existingTarget));
-    assertEquals(1, packConsole.registrationCount());
-    assertEquals(1, packConsole.closeCount());
-    assertFalse(packConsole.hasActiveRegistration());
+    assertRegistrationClosed(packRun.console());
     assertPrimaryFollowedBySecondaryFailure(
         packOutcome.error(),
         "Error: [policy] role=primary phase=PREFLIGHT",
@@ -1052,34 +928,20 @@ final class CliObservationTest {
     byte[] existingExtractedBytes = "preexisting-loose-file".getBytes(StandardCharsets.UTF_8);
     Files.write(existingExtracted, existingExtractedBytes);
 
-    ByteArrayOutputStream unpackStdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream unpackStderr = new ByteArrayOutputStream();
-    AtomicBoolean unpackThrew = new AtomicBoolean();
-    TestConsole unpackConsole = TestConsole.attached();
-    unpackConsole.onNanoTime(
-        () -> {
-          unpackConsole.advanceMillis(100);
-          if (!unpackThrew.get()
-              && unpackStderr.toString(StandardCharsets.UTF_8).contains("phase=CLEANUP")) {
-            unpackThrew.set(true);
-            throw new IllegalStateException("simulated-unpack-cleanup-observer-boom");
-          }
-        });
-    Outcome unpackOutcome =
-        invokeWithBuffers(
-            unpackConsole,
-            unpackStdout,
-            unpackStderr,
+    TriggeredRun unpackRun =
+        runThrowingOnStderr(
+            "phase=CLEANUP",
+            "simulated-unpack-cleanup-observer-boom",
             "unpack",
             archive.toString(),
             unpackDest.toString());
-    assertTrue(unpackThrew.get(), "Expected observer clock failure during unpack CLEANUP");
+    assertEquals(
+        1, unpackRun.triggerCount(), "Expected observer clock failure during unpack CLEANUP");
+    Result unpackOutcome = unpackRun.result();
     assertEquals(1, unpackOutcome.status());
     assertEquals("", unpackOutcome.output());
     assertArrayEquals(existingExtractedBytes, Files.readAllBytes(existingExtracted));
-    assertEquals(1, unpackConsole.registrationCount());
-    assertEquals(1, unpackConsole.closeCount());
-    assertFalse(unpackConsole.hasActiveRegistration());
+    assertRegistrationClosed(unpackRun.console());
     assertPrimaryFollowedBySecondaryFailure(
         unpackOutcome.error(),
         "Error: [policy] role=primary phase=PREFLIGHT",
@@ -1096,33 +958,22 @@ final class CliObservationTest {
     Path emptySource = Files.createDirectory(temporary.resolve("profile-secondary-empty"));
     Path target = temporary.resolve("profile-secondary.bsa");
 
-    ByteArrayOutputStream stdout = new ByteArrayOutputStream();
-    ByteArrayOutputStream stderr = new ByteArrayOutputStream();
-    AtomicBoolean threw = new AtomicBoolean();
-    TestConsole console = TestConsole.attached();
-    console.onNanoTime(
-        () -> {
-          console.advanceMillis(100);
-          if (!threw.get() && stderr.toString(StandardCharsets.UTF_8).contains("phase=CLEANUP")) {
-            threw.set(true);
-            throw new IllegalStateException("simulated-profile-cleanup-boom");
-          }
-        });
-    Outcome outcome =
-        invokeWithBuffers(
-            console,
-            stdout,
-            stderr,
+    TriggeredRun run =
+        runThrowingOnStderr(
+            "phase=CLEANUP",
+            "simulated-profile-cleanup-boom",
             "--compatibility-profile=bsarch-1.0/v1",
             "pack",
             emptySource.toString(),
             target.toString(),
             "-tes3");
-    assertTrue(threw.get());
+    assertEquals(1, run.triggerCount());
+    Result outcome = run.result();
     assertEquals(1, outcome.status());
     assertTrue(outcome.error().contains("Progress: operation=PACK"), outcome.error());
     assertFalse(outcome.error().contains("Error:"), outcome.error());
     assertTrue(Files.notExists(target));
+    assertRegistrationClosed(run.console());
     assertPrimaryFollowedBySecondaryFailure(
         outcome.output(),
         "Error: [policy] role=primary phase=PREFLIGHT",
@@ -1177,8 +1028,8 @@ final class CliObservationTest {
   /**
    * Direct CliApplication.renderFailure renders Primary Failure, multiple Secondary Failures,
    * retained Conformance Diagnostics, and exact ArtifactState.RESIDUAL_STAGING paths in Logical
-   * Plan Order onto both safe-default stderr and bsarch-1.0/v1 stdout streams without leaking
-   * exception messages or prose explanations (JBSA-CLI-011).
+   * Plan Order onto safe-default stderr (leaving stdout empty) and bsarch-1.0/v1 stdout (leaving
+   * stderr empty) without leaking exception messages or prose explanations (JBSA-CLI-011).
    */
   @Test
   void renderFailureEmitsPrimaryMultipleSecondariesDiagnosticsAndResidualArtifactsInLogicalOrder() {
@@ -1293,23 +1144,18 @@ final class CliObservationTest {
             "Artifact: ordinal=1 state=RESIDUAL_STAGING path=" + residualPart1,
             "Artifact: ordinal=2 state=RESIDUAL_STAGING path=" + residualPart2);
 
-    // Safe default diagnostics stream (stderr).
-    ByteArrayOutputStream safeStderr = new ByteArrayOutputStream();
-    try (PrintStream err = new PrintStream(safeStderr, true, StandardCharsets.UTF_8)) {
-      CliApplication.renderFailure(failure, err);
-    }
-    String safeRendered = safeStderr.toString(StandardCharsets.UTF_8);
-    assertEquals(expectedLines, safeRendered.lines().toList(), safeRendered);
-    assertNoLeakedProseOrMessages(safeRendered);
+    // Safe default diagnostics stream: stderr populated, stdout empty.
+    Result safe = CliTestRunner.renderFailure(failure, Optional.empty());
+    assertEquals("", safe.output());
+    assertEquals(expectedLines, safe.error().lines().toList(), safe.error());
+    assertNoLeakedProseOrMessages(safe.error());
 
-    // Compatibility profile bsarch-1.0/v1 diagnostics stream (stdout).
-    ByteArrayOutputStream profileStdout = new ByteArrayOutputStream();
-    try (PrintStream out = new PrintStream(profileStdout, true, StandardCharsets.UTF_8)) {
-      CliApplication.renderFailure(failure, out);
-    }
-    String profileRendered = profileStdout.toString(StandardCharsets.UTF_8);
-    assertEquals(expectedLines, profileRendered.lines().toList(), profileRendered);
-    assertNoLeakedProseOrMessages(profileRendered);
+    // Compatibility profile bsarch-1.0/v1 diagnostics stream: stdout populated, stderr empty.
+    Result profiled =
+        CliTestRunner.renderFailure(failure, Optional.of(CompatibilityProfile.BSARCH_1_0_V1));
+    assertEquals("", profiled.error());
+    assertEquals(expectedLines, profiled.output().lines().toList(), profiled.output());
+    assertNoLeakedProseOrMessages(profiled.output());
 
     // ArchiveCancelledException with a cleanup Secondary Failure and RESIDUAL_STAGING artifact.
     Failure cancelledPrimary =
@@ -1329,12 +1175,7 @@ final class CliObservationTest {
             Optional.empty(),
             List.of(secondaryFirst));
 
-    ByteArrayOutputStream cancelledBuf = new ByteArrayOutputStream();
-    try (PrintStream stream = new PrintStream(cancelledBuf, true, StandardCharsets.UTF_8)) {
-      CliApplication.renderFailure(cancelled, stream);
-    }
-    String cancelledRendered = cancelledBuf.toString(StandardCharsets.UTF_8);
-    assertEquals(
+    List<String> expectedCancelledLines =
         List.of(
             "Error: [cancelled] role=primary phase=PROCESSING ordinal=OptionalLong[0]"
                 + " diagnostic=Optional[operation.cancelled] location=Optional["
@@ -1344,10 +1185,24 @@ final class CliObservationTest {
                 + " diagnostic=Optional[cleanup.rollback-failed] location=Optional["
                 + rollbackLocation
                 + "]",
-            "Artifact: ordinal=0 state=RESIDUAL_STAGING path=" + residualPart1),
-        cancelledRendered.lines().toList(),
-        cancelledRendered);
-    assertFalse(cancelledRendered.contains("secret-cancelled-message"), cancelledRendered);
+            "Artifact: ordinal=0 state=RESIDUAL_STAGING path=" + residualPart1);
+
+    Result cancelledSafe = CliTestRunner.renderFailure(cancelled, Optional.empty());
+    assertEquals("", cancelledSafe.output());
+    assertEquals(
+        expectedCancelledLines, cancelledSafe.error().lines().toList(), cancelledSafe.error());
+    assertFalse(cancelledSafe.error().contains("secret-cancelled-message"), cancelledSafe.error());
+
+    Result cancelledProfiled =
+        CliTestRunner.renderFailure(cancelled, Optional.of(CompatibilityProfile.BSARCH_1_0_V1));
+    assertEquals("", cancelledProfiled.error());
+    assertEquals(
+        expectedCancelledLines,
+        cancelledProfiled.output().lines().toList(),
+        cancelledProfiled.output());
+    assertFalse(
+        cancelledProfiled.output().contains("secret-cancelled-message"),
+        cancelledProfiled.output());
   }
 
   private static void assertNoLeakedProseOrMessages(String rendered) {
