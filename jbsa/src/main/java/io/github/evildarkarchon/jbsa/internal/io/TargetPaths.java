@@ -422,8 +422,7 @@ public final class TargetPaths implements AutoCloseable {
       if (expected.containsKey(parent)) {
         state = expected.get(parent);
       } else {
-        PathIdentity.Snapshot snapshot = absentParent ? null : inspect(parent);
-        state = snapshot == null ? null : snapshot.entry();
+        state = PathIdentity.entryOf(absentParent ? null : inspect(parent));
         expected.put(parent, state);
       }
       if (state != null && (state.indirection() || !state.directory())) {
@@ -431,8 +430,7 @@ public final class TargetPaths implements AutoCloseable {
       }
       absentParent = state == null;
     }
-    PathIdentity.Snapshot targetSnapshot = absentParent ? null : inspect(target);
-    PathIdentity.Entry state = targetSnapshot == null ? null : targetSnapshot.entry();
+    PathIdentity.Entry state = PathIdentity.entryOf(absentParent ? null : inspect(target));
     if (state != null && (state.indirection() || !state.regular())) {
       throw context.failure(FailureKind.POLICY, "extraction.unsafe-target", null);
     }
@@ -461,8 +459,7 @@ public final class TargetPaths implements AutoCloseable {
     if (!expected.containsKey(path)) {
       throw location.roleFailure("extraction.destination-changed", null);
     }
-    PathIdentity.Snapshot current = inspect(path, location);
-    PathIdentity.Entry actual = current == null ? null : current.entry();
+    PathIdentity.Entry actual = PathIdentity.entryOf(inspect(path, location));
     if (!Objects.equals(expected.get(path), actual)) {
       throw location.roleFailure("extraction.destination-changed", null);
     }
