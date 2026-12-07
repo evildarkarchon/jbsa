@@ -5,6 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.evildarkarchon.jbsa.CompatibilityProfile;
+import io.github.evildarkarchon.jbsa.PackOptions;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,7 +20,10 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
-/** Exercises the command process boundary without depending on parser implementation details. */
+/**
+ * Exercises CLI observations in-process through CliApplication against real BethesdaArchives, plus
+ * one focused packaged-JAR smoke test for Main.main.
+ */
 class MainTest {
   @TempDir Path temporary;
 
@@ -700,56 +707,111 @@ class MainTest {
     assertFalse(Files.exists(safe));
   }
 
-  /** Legacy split parsing caps large values and treats an absent value as the family default. */
+  /**
+   * Narrow parser-boundary check retained solely for BSARCH-1.0-V1-CLI-SPLIT-PARSE split targets
+   * that cannot be distinguished without multi-GiB fixtures (-split:100 -> 8 GiB, -split:word -> 0,
+   * -split -> FamilyDefault); safe -split:100 rejection runs in-process through CliApplication.
+   */
   @Test
   void profileSplitParsingRetainsTheQualifiedBoundaries() {
     String[] base = {"--compatibility-profile=bsarch-1.0/v1", "pack", "source", "archive", "-tes3"};
     assertEquals(
-        new io.github.evildarkarchon.jbsa.PackOptions.Splitting.UpToBytes(8L << 30),
+        new PackOptions.Splitting.UpToBytes(8L << 30),
         parseValid(append(base, "-split:100")).packOptions().splitting());
     assertEquals(
-        new io.github.evildarkarchon.jbsa.PackOptions.Splitting.UpToBytes(0),
+        new PackOptions.Splitting.UpToBytes(0),
         parseValid(append(base, "-split:word")).packOptions().splitting());
     assertEquals(
-        new io.github.evildarkarchon.jbsa.PackOptions.Splitting.FamilyDefault(),
+        new PackOptions.Splitting.FamilyDefault(),
         parseValid(append(base, "-split")).packOptions().splitting());
-    assertEquals(
-        new io.github.evildarkarchon.jbsa.PackOptions.Splitting.LegacyPerEntry(),
-        parseValid(append(base, "-split:-1")).packOptions().splitting());
-    Invocation.Result invalid =
-        Invocation.parse(new String[] {"pack", "source", "archive", "-tes3", "-split:100"});
-    assertTrue(
-        invalid instanceof Invocation.Result.Invalid(var profile, var reason)
-            && profile.isEmpty()
-            && !reason.isEmpty(),
-        () -> "Expected safe invalid result, got: " + invalid);
+
+    Path rejected = temporary.resolve("safe-split-100.bsa");
+    Result safeSplit = run("pack", "source", rejected.toString(), "-tes3", "-split:100");
+    assertEquals(2, safeSplit.status(), safeSplit.output());
+    assertEquals("", safeSplit.output());
+    assertTrue(safeSplit.error().startsWith("Error: [invocation]"), safeSplit.error());
+    assertTrue(Files.notExists(rejected));
   }
 
-  /** Explicit zero flags stay literal in safe parsing and become automatic only in the profile. */
+  /**
+   * Safe explicit zero flags stay literal at the library boundary: -af:0 fails BSA policy and -ff:0
+   * writes literal zero instead of automatic file flags.
+   */
   @Test
-  void profileZeroFlagsDoNotChangeSafeExplicitZero() {
-    String[] safe = {"pack", "source", "archive", "-tes4", "-af:0", "-ff:0"};
-    String[] profile = {
-      "--compatibility-profile=bsarch-1.0/v1",
-      "pack",
-      "source",
-      "archive",
-      "-tes4",
-      "-af:0",
-      "-ff:0"
-    };
-    assertEquals(
-        new io.github.evildarkarchon.jbsa.FlagSelection.Explicit(0),
-        parseValid(safe).packOptions().archiveFlags());
-    assertEquals(
-        new io.github.evildarkarchon.jbsa.FlagSelection.Explicit(0),
-        parseValid(safe).packOptions().fileFlags());
-    assertEquals(
-        io.github.evildarkarchon.jbsa.FlagSelection.AUTOMATIC,
-        parseValid(profile).packOptions().archiveFlags());
-    assertEquals(
-        io.github.evildarkarchon.jbsa.FlagSelection.AUTOMATIC,
-        parseValid(profile).packOptions().fileFlags());
+  void safeZeroFlagsRemainExplicitAtTheLibraryBoundary() throws Exception {
+    assertSafeExplicitZeroFlags();
+  }
+
+  /**
+   * Explicit zero flags stay literal in safe mode (-af:0 rejected, -ff:0 written as 0) and map to
+   * automatic flag selection only in bsarch-1.0/v1.
+   */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void profileZeroFlagsDoNotChangeSafeExplicitZero() throws Exception {
+    Path source = assertSafeExplicitZeroFlags();
+
+    Path profiledZero = temporary.resolve("profile-zero.bsa");
+    Result profiled =
+        run(
+            "--compatibility-profile=bsarch-1.0/v1",
+            "pack",
+            source.toString(),
+            profiledZero.toString(),
+            "-tes4",
+            "-af:0",
+            "-ff:0");
+    assertEquals(0, profiled.status(), profiled.output() + profiled.error());
+    assertEquals("", profiled.error());
+
+    Path profiledAutomatic = temporary.resolve("profile-automatic.bsa");
+    Result omitted =
+        run(
+            "--compatibility-profile=bsarch-1.0/v1",
+            "pack",
+            source.toString(),
+            profiledAutomatic.toString(),
+            "-tes4");
+    assertEquals(0, omitted.status(), omitted.output() + omitted.error());
+    assertArrayEquals(Files.readAllBytes(profiledAutomatic), Files.readAllBytes(profiledZero));
+
+    Result inspectedProfiled = run(profiledZero.toString());
+    assertEquals(0, inspectedProfiled.status(), inspectedProfiled.error());
+    assertTrue(inspectedProfiled.output().contains("File flags: 1"), inspectedProfiled.output());
+  }
+
+  /** Verifies safe -af:0 rejection and literal -ff:0 preservation against real jbsa. */
+  private Path assertSafeExplicitZeroFlags() throws Exception {
+    Path source = Files.createTempDirectory(temporary, "zero-flags-source");
+    Path meshes = Files.createDirectory(source.resolve("meshes"));
+    Files.writeString(meshes.resolve("a.nif"), "payload");
+
+    Path safeArchiveFlagsZero = temporary.resolve(source.getFileName() + "-safe-af-zero.bsa");
+    Result rejectedAf =
+        run("pack", source.toString(), safeArchiveFlagsZero.toString(), "-tes4", "-af:0");
+    assertEquals(1, rejectedAf.status(), rejectedAf.output() + rejectedAf.error());
+    assertEquals("", rejectedAf.output());
+    assertTrue(rejectedAf.error().contains("bsa.invalid-archive-flags"), rejectedAf.error());
+    assertTrue(Files.notExists(safeArchiveFlagsZero));
+
+    Path safeFileFlagsZero = temporary.resolve(source.getFileName() + "-safe-ff-zero.bsa");
+    Result explicitFfZero =
+        run("pack", source.toString(), safeFileFlagsZero.toString(), "-tes4", "-ff:0");
+    assertEquals(0, explicitFfZero.status(), explicitFfZero.error());
+    Result inspectedExplicitFfZero = run(safeFileFlagsZero.toString());
+    assertEquals(0, inspectedExplicitFfZero.status(), inspectedExplicitFfZero.error());
+    assertTrue(
+        inspectedExplicitFfZero.output().contains("File flags: 0"),
+        inspectedExplicitFfZero.output());
+
+    Path safeAutomatic = temporary.resolve(source.getFileName() + "-safe-automatic.bsa");
+    Result automaticSafe = run("pack", source.toString(), safeAutomatic.toString(), "-tes4");
+    assertEquals(0, automaticSafe.status(), automaticSafe.error());
+    Result inspectedAutomatic = run(safeAutomatic.toString());
+    assertEquals(0, inspectedAutomatic.status(), inspectedAutomatic.error());
+    assertTrue(inspectedAutomatic.output().contains("File flags: 1"), inspectedAutomatic.output());
+    return source;
   }
 
   private static Invocation parseValid(String[] arguments) {
@@ -983,18 +1045,45 @@ class MainTest {
     }
   }
 
+  /**
+   * Focused packaged-JAR subprocess smoke test verifying Main.main across the built jbsa-cli module
+   * path and ThinCliLaunchArguments: System.exit statuses (0, 1, 2), UTF-8 stdio capture, and the
+   * packaged JPMS --version descriptor version plus compatibility profile digest.
+   */
   @Test
   void versionReportsArtifactAndProfileAndOperationalFailuresUseStderr() throws Exception {
-    Result version = run("--VERSION");
-    assertEquals(0, version.status());
-    assertTrue(version.output().startsWith("JBSA " + System.getProperty("jbsa.version")));
-    assertTrue(version.output().contains("bsarch-1.0/v1 SHA-256 9577D821"));
+    Result version = runPackagedJar("--VERSION");
+    assertEquals(0, version.status(), version.error());
+    assertTrue(
+        version.output().startsWith("JBSA " + System.getProperty("jbsa.version")),
+        version.output());
+    assertTrue(
+        version
+            .output()
+            .contains(
+                "bsarch-1.0/v1 SHA-256 " + CompatibilityProfile.BSARCH_1_0_V1.contentDigest()),
+        version.output());
     assertEquals("", version.error());
-    Result missing = run(temporary.resolve("missing.bsa").toString());
-    assertEquals(1, missing.status());
-    assertEquals("", missing.output());
-    assertTrue(missing.error().startsWith("Error: [source]"));
-    assertTrue(missing.error().contains("phase=PREFLIGHT"));
+
+    Path missing = temporary.resolve("café-missing.bsa");
+    Result missingSafe = runPackagedJar(missing.toString());
+    assertEquals(1, missingSafe.status(), missingSafe.output());
+    assertEquals("", missingSafe.output());
+    assertTrue(missingSafe.error().startsWith("Error: [source]"), missingSafe.error());
+    assertTrue(missingSafe.error().contains("phase=PREFLIGHT"), missingSafe.error());
+    assertTrue(missingSafe.error().contains("café-missing.bsa"), missingSafe.error());
+
+    Result missingProfiled =
+        runPackagedJar("--compatibility-profile=bsarch-1.0/v1", missing.toString());
+    assertEquals(1, missingProfiled.status(), missingProfiled.error());
+    assertTrue(missingProfiled.output().startsWith("Error: [source]"), missingProfiled.output());
+    assertTrue(missingProfiled.output().contains("café-missing.bsa"), missingProfiled.output());
+    assertEquals("", missingProfiled.error());
+
+    Result invalid = runPackagedJar("pack", "missing");
+    assertEquals(2, invalid.status(), invalid.output());
+    assertEquals("", invalid.output());
+    assertTrue(invalid.error().startsWith("Error: [invocation]"), invalid.error());
   }
 
   /**
@@ -1257,6 +1346,21 @@ class MainTest {
             "-split:-1");
     assertEquals(0, omittedFlags.status(), omittedFlags.output() + omittedFlags.error());
     assertArrayEquals(Files.readAllBytes(automatic), Files.readAllBytes(archive));
+
+    Path tes3Split = temporary.resolve("legacy-tes3-split.bsa");
+    Result tes3Packed =
+        run(
+            "--compatibility-profile=bsarch-1.0/v1",
+            "pack",
+            source.getParent().toString(),
+            tes3Split.toString(),
+            "-tes3",
+            "-split:-1");
+    assertEquals(0, tes3Packed.status(), tes3Packed.output() + tes3Packed.error());
+    assertEquals(
+        2, tes3Packed.output().lines().filter(line -> line.startsWith("Archive part:")).count());
+    assertTrue(Files.isRegularFile(tes3Split));
+    assertTrue(Files.isRegularFile(temporary.resolve("legacy-tes3-split2.bsa")));
   }
 
   /** Appends one switch without changing the reusable command operands. */
@@ -1300,8 +1404,21 @@ class MainTest {
   /** One selected writable family and its valid compression and source type. */
   private record WorkerCase(String selector, String codec, boolean dds) {}
 
-  /** Launches the modular entry point from the Gradle JARs and captures UTF-8. */
-  private Result run(String... arguments) throws Exception {
+  /** Executes the CLI in-process against BethesdaArchives.standard() with a detached console. */
+  private Result run(String... arguments) {
+    ByteArrayOutputStream output = new ByteArrayOutputStream();
+    ByteArrayOutputStream error = new ByteArrayOutputStream();
+    int status;
+    try (PrintStream out = new PrintStream(output, true, StandardCharsets.UTF_8);
+        PrintStream err = new PrintStream(error, true, StandardCharsets.UTF_8)) {
+      status = CliApplication.run(arguments, out, err, TestConsole.detached());
+    }
+    return new Result(
+        status, output.toString(StandardCharsets.UTF_8), error.toString(StandardCharsets.UTF_8));
+  }
+
+  /** Launches the packaged modular entry point from the Gradle JARs and captures UTF-8 stdio. */
+  private Result runPackagedJar(String... arguments) throws Exception {
     List<String> command = new ArrayList<>();
     String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
     command.add(Path.of(System.getProperty("java.home"), "bin", executable).toString());
