@@ -790,7 +790,8 @@ public final class PublicationTransaction {
       }
       // Readback needs a closed write handle under Windows sharing rules, but must precede commit.
       part.writer.validate(part.staged);
-      part.stagedIdentity = files.inspect(part.staged);
+      PathIdentity.Snapshot staged = files.inspect(part.staged);
+      part.stagedIdentity = staged == null ? null : staged.entry();
       return size;
     }
 
@@ -898,7 +899,8 @@ public final class PublicationTransaction {
         // Readback and identity inspection happen after the write handle closes on Windows.
         part.writer.validate(part.staged);
         // On this worker thread too, identity reads go through the (thread-safe) fault seam.
-        StagedResult result = new StagedResult(size, files.inspect(part.staged));
+        PathIdentity.Snapshot staged = files.inspect(part.staged);
+        StagedResult result = new StagedResult(size, staged == null ? null : staged.entry());
         handleAndValidationClosed = true;
         return result;
       } catch (IOException failure) {
@@ -959,9 +961,13 @@ public final class PublicationTransaction {
     private void publish(Part part) throws IOException {
       recheck(part, false);
       if (part.predecessor) {
-        part.backupIdentity = files.inspect(part.target);
+        PathIdentity.Snapshot backupSnapshot = files.inspect(part.target);
+        if (backupSnapshot == null || !backupSnapshot.regular() || backupSnapshot.indirection()) {
+          throw context().roleFailure("extraction.destination-changed", null);
+        }
+        part.backupIdentity = backupSnapshot.entry();
         part.backup = staging.resolve("backup-" + part.ordinal);
-        ResourceBudget.Lease backupCredit = budget.reserve(0, 0, 0, Files.size(part.target));
+        ResourceBudget.Lease backupCredit = budget.reserve(0, 0, 0, backupSnapshot.size());
         credits.add(backupCredit);
         files.move(part.target, part.backup);
         own(part.backup, part.ordinal);
@@ -997,7 +1003,7 @@ public final class PublicationTransaction {
           recheck(part, true);
           if (part.state == ArtifactState.PUBLISHED) {
             var current = files.inspect(part.target);
-            if (!Objects.equals(current, part.stagedIdentity)) {
+            if (!Objects.equals(current == null ? null : current.entry(), part.stagedIdentity)) {
               part.state = current == null ? ArtifactState.MISSING : ArtifactState.UNCHANGED;
               throw context().roleFailure("destination.changed-during-rollback", null);
             }
@@ -1005,7 +1011,8 @@ public final class PublicationTransaction {
             part.state = ArtifactState.MISSING;
           }
           if (part.backedUp) {
-            if (!Objects.equals(part.backupIdentity, files.inspect(part.backup))) {
+            var backup = files.inspect(part.backup);
+            if (!Objects.equals(part.backupIdentity, backup == null ? null : backup.entry())) {
               throw context().roleFailure("destination.changed-backup", null);
             }
             files.move(part.backup, part.target);
@@ -1080,8 +1087,10 @@ public final class PublicationTransaction {
           var current = files.inspect(part.target);
           if (current == null) part.state = ArtifactState.MISSING;
           else if (part.state == ArtifactState.MISSING
-              || (part.state == ArtifactState.PUBLISHED && !current.equals(part.stagedIdentity))
-              || (part.state == ArtifactState.RESTORED && !current.equals(part.backupIdentity))) {
+              || (part.state == ArtifactState.PUBLISHED
+                  && !current.entry().equals(part.stagedIdentity))
+              || (part.state == ArtifactState.RESTORED
+                  && !current.entry().equals(part.backupIdentity))) {
             part.state = ArtifactState.UNCHANGED;
           }
         } catch (IOException | UnsupportedOperationException | SecurityException cause) {
@@ -1226,7 +1235,7 @@ public final class PublicationTransaction {
   }
 
   /** Immutable worker evidence; its staged-file credits belong to the containing Outcome. */
-  private record StagedResult(long size, PathIdentity.Snapshot identity) implements AutoCloseable {
+  private record StagedResult(long size, PathIdentity.Entry identity) implements AutoCloseable {
     /** The coordinator owns the staged path and the Outcome owns every live resource credit. */
     @Override
     public void close() {
@@ -1250,8 +1259,8 @@ public final class PublicationTransaction {
     final boolean predecessor;
     Path staged;
     Path backup;
-    PathIdentity.Snapshot stagedIdentity;
-    PathIdentity.Snapshot backupIdentity;
+    PathIdentity.Entry stagedIdentity;
+    PathIdentity.Entry backupIdentity;
     boolean backedUp;
     ResourceBudget.Lease scratch;
     OrderedWorkerRunner.Outcome<StagedResult> parallelOutcome;

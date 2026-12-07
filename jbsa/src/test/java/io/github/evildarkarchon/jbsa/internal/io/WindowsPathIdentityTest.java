@@ -3,8 +3,11 @@ package io.github.evildarkarchon.jbsa.internal.io;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -67,6 +70,32 @@ final class WindowsPathIdentityTest {
       assertEquals(snapshot.identity(), WindowsPathIdentity.inspect(junction).identity());
     } finally {
       Files.delete(junction);
+    }
+  }
+
+  /**
+   * Native handle inspection captures exact byte length and 100-nanosecond last-write time matching
+   * NIO, including pre-1970 timestamps.
+   */
+  @Test
+  void capturesSizeAndHundredNanosecondLastModifiedParityWithNio() throws Exception {
+    Path file = directory.resolve("timed.bin");
+    byte[] payload = "windows-filetime-100ns-parity".getBytes(StandardCharsets.UTF_8);
+    Files.write(file, payload);
+    for (Instant instant :
+        new Instant[] {
+          Instant.ofEpochSecond(1_712_345_678L, 123_456_700L),
+          Instant.ofEpochSecond(-1L, 999_999_900L),
+          Instant.EPOCH
+        }) {
+      FileTime expected = FileTime.from(instant);
+      Files.setLastModifiedTime(file, expected);
+      PathIdentity.Snapshot snapshot = WindowsPathIdentity.inspect(file);
+      assertNotNull(snapshot);
+      assertEquals(payload.length, snapshot.size());
+      assertEquals(Files.size(file), snapshot.size());
+      assertEquals(expected, snapshot.lastModified());
+      assertEquals(Files.getLastModifiedTime(file), snapshot.lastModified());
     }
   }
 }
