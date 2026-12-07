@@ -55,13 +55,18 @@ public final class PackSources {
       } else if (source instanceof PackSource.NamedFile named) {
         Path path = named.path().toAbsolutePath().normalize();
         rejectOutput(path, request.destination(), IoContext.source(path, Operation.PACK));
-        admit(loose(named.name(), path, encoding), overlay, request, operation, budget);
+        admit(
+            loose(named.name(), path, SourceFile.plan(path), encoding),
+            overlay,
+            request,
+            operation,
+            budget);
       } else if (source instanceof PackSource.DetectedPath detected) {
         Path path = detected.path().toAbsolutePath().normalize();
         // Each check is located at the path it examined, here the detected root itself.
         IoContext context = IoContext.source(path, Operation.PACK);
         rejectOutput(path, request.destination(), context);
-        PathIdentity.Snapshot shape = shape(path);
+        PathIdentity.Snapshot shape = PathIdentity.inspect(path, context);
         if (shape == null || shape.indirection())
           throw context.roleFailure("source.not-regular", null);
         if (shape.directory()) {
@@ -78,11 +83,11 @@ public final class PackSources {
           for (Entry entry : discovered)
             if (included(entry.displayName, request.options())) overlay.put(entry.identity, entry);
         } else if (shape.regular()) {
-          SourceFile stable = SourceFile.plan(path);
+          SourceFile stable = SourceFile.fromSnapshot(path, shape);
           ArchiveDetection detection = BethesdaArchives.standard().detect(path);
           if (detection.status() == DetectionStatus.UNRECOGNIZED) {
             admit(
-                loose(path.getFileName().toString(), path, encoding),
+                loose(path.getFileName().toString(), path, stable, encoding),
                 overlay,
                 request,
                 operation,
@@ -162,7 +167,8 @@ public final class PackSources {
           public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes)
               throws IOException {
             operation.checkpoint(OperationPhase.PREFLIGHT, OptionalLong.empty());
-            var current = shape(directory);
+            var current =
+                PathIdentity.inspect(directory, IoContext.source(directory, Operation.PACK));
             return current != null && current.directory() && !current.indirection()
                 ? FileVisitResult.CONTINUE
                 : FileVisitResult.SKIP_SUBTREE;
@@ -174,9 +180,14 @@ public final class PackSources {
               throws IOException {
             if (PublicationTransaction.isArchivePart(file, request.destination()))
               return FileVisitResult.CONTINUE;
-            var current = shape(file);
+            var current = PathIdentity.inspect(file, IoContext.source(file, Operation.PACK));
             if (current != null && current.regular() && !current.indirection()) {
-              Entry entry = loose(root.relativize(file).toString(), file, encoding);
+              Entry entry =
+                  loose(
+                      root.relativize(file).toString(),
+                      file,
+                      SourceFile.fromSnapshot(file, current),
+                      encoding);
               // Count candidates before retaining them, even if a later overlay replaces
               // them.
               account(entry, operation, budget);
@@ -239,26 +250,9 @@ public final class PackSources {
       throw context.failure(FailureKind.POLICY, "source.output-overlap", null);
   }
 
-  /**
-   * Obtains no-follow Windows classification, treating absent native support as a capability. A
-   * failure is located at the path examined.
-   */
-  private static PathIdentity.Snapshot shape(Path path) throws IOException {
-    IoContext context = IoContext.source(path, Operation.PACK);
-    try {
-      return PathIdentity.inspect(path);
-    } catch (UnsupportedOperationException failure) {
-      throw context.failure(FailureKind.CAPABILITY, "source.identity-unavailable", failure);
-    } catch (SecurityException failure) {
-      throw context.roleFailure("source.attributes", failure);
-    } catch (IOException failure) {
-      throw context.structure(failure, "source.attributes");
-    }
-  }
-
-  /** Plans one loose source and revalidates its identity around bounded, deny-write consumption. */
-  private static Entry loose(String name, Path path, Charset encoding) throws IOException {
-    SourceFile source = SourceFile.plan(path);
+  /** Wraps one planned loose source with revalidated, bounded, deny-write consumption. */
+  private static Entry loose(String name, Path path, SourceFile source, Charset encoding)
+      throws ArchiveException {
     return entry(
         name,
         source.size(),
