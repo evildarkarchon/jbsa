@@ -3,7 +3,6 @@ package io.github.evildarkarchon.jbsa.cli;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
@@ -707,19 +706,23 @@ class MainTest {
     String[] base = {"--compatibility-profile=bsarch-1.0/v1", "pack", "source", "archive", "-tes3"};
     assertEquals(
         new io.github.evildarkarchon.jbsa.PackOptions.Splitting.UpToBytes(8L << 30),
-        Invocation.parse(append(base, "-split:100")).packOptions().splitting());
+        parseValid(append(base, "-split:100")).packOptions().splitting());
     assertEquals(
         new io.github.evildarkarchon.jbsa.PackOptions.Splitting.UpToBytes(0),
-        Invocation.parse(append(base, "-split:word")).packOptions().splitting());
+        parseValid(append(base, "-split:word")).packOptions().splitting());
     assertEquals(
         new io.github.evildarkarchon.jbsa.PackOptions.Splitting.FamilyDefault(),
-        Invocation.parse(append(base, "-split")).packOptions().splitting());
+        parseValid(append(base, "-split")).packOptions().splitting());
     assertEquals(
         new io.github.evildarkarchon.jbsa.PackOptions.Splitting.LegacyPerEntry(),
-        Invocation.parse(append(base, "-split:-1")).packOptions().splitting());
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> Invocation.parse(new String[] {"pack", "source", "archive", "-tes3", "-split:100"}));
+        parseValid(append(base, "-split:-1")).packOptions().splitting());
+    Invocation.Result invalid =
+        Invocation.parse(new String[] {"pack", "source", "archive", "-tes3", "-split:100"});
+    assertTrue(
+        invalid instanceof Invocation.Result.Invalid(var profile, var reason)
+            && profile.isEmpty()
+            && !reason.isEmpty(),
+        () -> "Expected safe invalid result, got: " + invalid);
   }
 
   /** Explicit zero flags stay literal in safe parsing and become automatic only in the profile. */
@@ -737,16 +740,24 @@ class MainTest {
     };
     assertEquals(
         new io.github.evildarkarchon.jbsa.FlagSelection.Explicit(0),
-        Invocation.parse(safe).packOptions().archiveFlags());
+        parseValid(safe).packOptions().archiveFlags());
     assertEquals(
         new io.github.evildarkarchon.jbsa.FlagSelection.Explicit(0),
-        Invocation.parse(safe).packOptions().fileFlags());
+        parseValid(safe).packOptions().fileFlags());
     assertEquals(
         io.github.evildarkarchon.jbsa.FlagSelection.AUTOMATIC,
-        Invocation.parse(profile).packOptions().archiveFlags());
+        parseValid(profile).packOptions().archiveFlags());
     assertEquals(
         io.github.evildarkarchon.jbsa.FlagSelection.AUTOMATIC,
-        Invocation.parse(profile).packOptions().fileFlags());
+        parseValid(profile).packOptions().fileFlags());
+  }
+
+  private static Invocation parseValid(String[] arguments) {
+    Invocation.Result result = Invocation.parse(arguments);
+    if (result instanceof Invocation.Result.Parsed(Invocation invocation)) {
+      return invocation;
+    }
+    throw new AssertionError("Expected parsed invocation, got: " + result);
   }
 
   /** Only an existing malformed archive earns the profile's information-error zero status. */
