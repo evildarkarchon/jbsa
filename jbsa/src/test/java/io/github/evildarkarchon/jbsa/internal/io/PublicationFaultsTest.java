@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -25,7 +26,8 @@ import org.junit.jupiter.api.io.TempDir;
 final class PublicationFaultsTest {
   /** An identity no real file has: another actor's file now occupies the path. */
   private static final PathIdentity.Snapshot FOREIGN_FILE =
-      new PathIdentity.Snapshot("foreign", false, true, false);
+      new PathIdentity.Snapshot(
+          new PathIdentity.Entry("foreign", false, true, false), 0L, FileTime.fromMillis(0));
 
   @TempDir Path directory;
   @TempDir Path scratch;
@@ -321,7 +323,10 @@ final class PublicationFaultsTest {
           PathIdentity.Snapshot inspect(Path path) throws IOException {
             if (path.equals(last)) lastRechecked.set(true);
             if (lastRechecked.get() && path.equals(root))
-              return new PathIdentity.Snapshot("foreign", true, false, false);
+              return new PathIdentity.Snapshot(
+                  new PathIdentity.Entry("foreign", true, false, false),
+                  0L,
+                  FileTime.fromMillis(0));
             return super.inspect(path);
           }
         };
@@ -630,6 +635,130 @@ final class PublicationFaultsTest {
   }
 
   /**
+   * Under TargetPolicy.REPLACE, backup scratch credit is reserved from the predecessor's atomic
+   * Snapshot.size() rather than calling Files.size(target).
+   */
+  @Test
+  void replaceReservesBackupScratchCreditFromAtomicPredecessorSnapshot() throws Exception {
+    Path target = Files.writeString(directory.resolve("archive.ba2"), "x");
+    var targetInspections = new AtomicInteger();
+    var files =
+        new PublicationTransaction.FileActions() {
+          @Override
+          PathIdentity.Snapshot inspect(Path path) throws IOException {
+            PathIdentity.Snapshot real = super.inspect(path);
+            // 1st: preflight; 2nd: pre-commit recheck; 3rd: publish recheck; 4th: backup snapshot.
+            if (path.equals(target) && targetInspections.incrementAndGet() == 4) {
+              return new PathIdentity.Snapshot(real.entry(), 100L, real.lastModified());
+            }
+            return real;
+          }
+        };
+    ResourceLimits tightScratch =
+        new ResourceLimits(
+            1_000_000L, 1_073_741_824L, 1_099_511_627_776L, 10L, 1_000_000L, 4_096L, 256L);
+    ArchiveException failure =
+        assertThrows(
+            ArchiveException.class,
+            () -> planned(target, List.of(bytes(1)), TargetPolicy.REPLACE, files, tightScratch));
+    assertEquals(
+        located(FailureKind.POLICY, OperationPhase.PUBLISHING, 0, "operation.resource-limit"),
+        located(failure.primaryFailure()));
+    assertEquals("x", Files.readString(target));
+  }
+
+  /**
+   * Under TargetPolicy.REPLACE, if the predecessor becomes absent, non-regular, or an indirection
+   * at the backup inspection inside publish, publication fails with extraction.destination-changed.
+   */
+  @Test
+  void replaceRejectsAbsentNonRegularOrIndirectionPredecessorSnapshot() throws Exception {
+    PathIdentity.Snapshot directorySnapshot =
+        new PathIdentity.Snapshot(
+            new PathIdentity.Entry("dir", true, false, false), 0L, FileTime.fromMillis(0));
+    PathIdentity.Snapshot indirectionSnapshot =
+        new PathIdentity.Snapshot(
+            new PathIdentity.Entry("link", false, true, true), 4L, FileTime.fromMillis(0));
+
+    int caseIndex = 0;
+    for (PathIdentity.Snapshot mutated :
+        new PathIdentity.Snapshot[] {null, directorySnapshot, indirectionSnapshot}) {
+      Path target = Files.writeString(directory.resolve("case-" + caseIndex++ + ".ba2"), "old");
+      var targetInspections = new AtomicInteger();
+      var files =
+          new PublicationTransaction.FileActions() {
+            @Override
+            PathIdentity.Snapshot inspect(Path path) throws IOException {
+              // 1st: preflight; 2nd: pre-commit recheck; 3rd: publish recheck; 4th: backup read.
+              if (path.equals(target) && targetInspections.incrementAndGet() == 4) {
+                return mutated;
+              }
+              return super.inspect(path);
+            }
+          };
+      ArchiveException failure =
+          assertThrows(
+              ArchiveException.class,
+              () -> planned(target, List.of(bytes(1)), TargetPolicy.REPLACE, files));
+      assertEquals(
+          located(
+              FailureKind.DESTINATION,
+              OperationPhase.PUBLISHING,
+              0,
+              "extraction.destination-changed"),
+          located(failure.primaryFailure()));
+      assertEquals("old", Files.readString(target));
+    }
+  }
+
+  /**
+   * Rollback and settlement compare PathIdentity.Entry rather than full Snapshot metadata, so a
+   * timestamp or size shift on an unchanged entry identity still matches staged and backup files.
+   */
+  @Test
+  void rollbackAndSettlementCompareEntryIdentityIgnoringMetadataShifts() throws Exception {
+    Path first = Files.writeString(directory.resolve("archive.ba2"), "old one");
+    Path second = Files.writeString(directory.resolve("archive2.ba2"), "old two");
+    var failed = new AtomicBoolean();
+    FileTime shiftedTime = FileTime.fromMillis(999_000L);
+    var files =
+        new PublicationTransaction.FileActions() {
+          @Override
+          void move(Path source, Path target) throws IOException {
+            if (source.getFileName().toString().equals("part-1") && target.equals(second)) {
+              failed.set(true);
+              throw new IOException("injected second part install failure");
+            }
+            super.move(source, target);
+          }
+
+          @Override
+          PathIdentity.Snapshot inspect(Path path) throws IOException {
+            PathIdentity.Snapshot real = super.inspect(path);
+            if (failed.get() && real != null) {
+              return new PathIdentity.Snapshot(real.entry(), real.size() + 17L, shiftedTime);
+            }
+            return real;
+          }
+        };
+    ArchiveException failure =
+        assertThrows(
+            ArchiveException.class,
+            () -> planned(first, List.of(bytes(7), bytes(8)), TargetPolicy.REPLACE, files));
+    assertEquals(
+        located(FailureKind.DESTINATION, OperationPhase.PUBLISHING, 1, "operation.destination-io"),
+        located(failure.primaryFailure()));
+    assertEquals(List.of(), secondaries(failure));
+    assertEquals(
+        List.of(
+            new Artifact(first, 0, ArtifactState.RESTORED),
+            new Artifact(second, 1, ArtifactState.RESTORED)),
+        failure.artifacts());
+    assertEquals("old one", Files.readString(first));
+    assertEquals("old two", Files.readString(second));
+  }
+
+  /**
    * Runs a streamed archive-set plan on the budget its planner shares, the way the Pack Pipeline
    * does: per-entry planner leases and the layout's metadata stay charged until the budget closes,
    * and the coordinator's windows stay reserved across publication.
@@ -640,13 +769,23 @@ final class PublicationFaultsTest {
       TargetPolicy policy,
       PublicationTransaction.FileActions files)
       throws ArchiveException {
+    return planned(destination, writers, policy, files, limits());
+  }
+
+  private OperationReport planned(
+      Path destination,
+      List<PublicationTransaction.Writer> writers,
+      TargetPolicy policy,
+      PublicationTransaction.FileActions files,
+      ResourceLimits limits)
+      throws ArchiveException {
     var operation = session(Operation.PACK);
     IoContext context = IoContext.destination(destination, Operation.PACK);
     var plan = PublicationTransaction.Plan.ArchiveSet.streamed(destination, writers, policy);
     return operation.run(
         context,
         resources -> {
-          ResourceBudget budget = ResourceBudget.forMutation(limits(), context);
+          ResourceBudget budget = ResourceBudget.forMutation(limits, context);
           resources.register(budget::close, context);
           operation.begin();
           for (int index = 0; index < writers.size(); index++) budget.reserve(1024, 0, 0, 0);

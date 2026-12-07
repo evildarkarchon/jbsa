@@ -7,8 +7,11 @@ import io.github.evildarkarchon.jbsa.FailureKind;
 import io.github.evildarkarchon.jbsa.Operation;
 import io.github.evildarkarchon.jbsa.OperationPhase;
 import io.github.evildarkarchon.jbsa.TargetPolicy;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.List;
 import java.util.OptionalLong;
 import org.junit.jupiter.api.Test;
@@ -431,6 +434,188 @@ final class TargetPathsTest {
       Files.createDirectory(root);
       assertCallerLocation(assertThrows(ArchiveException.class, () -> plan.recheckRoot(caller())));
     }
+  }
+
+  /**
+   * Creating children or updating timestamps on the destination root or ancestor directories must
+   * not look like destination replacement during preflight or subsequent rechecks.
+   */
+  @Test
+  void directoryTimestampAndChildMutationsDoNotBreakContainment() throws Exception {
+    Path root = Files.createDirectory(directory.resolve("root"));
+    Path folder = Files.createDirectory(root.resolve("folder"));
+    Files.setLastModifiedTime(root, FileTime.from(Instant.ofEpochSecond(1_600_000_000L)));
+    Files.setLastModifiedTime(folder, FileTime.from(Instant.ofEpochSecond(1_600_000_000L)));
+
+    var actions =
+        new PublicationTransaction.FileActions() {
+          @Override
+          PathIdentity.Pin pin(Path path) throws IOException {
+            // Mutate root's children and mtime between root inspection and pinning.
+            Files.writeString(root.resolve("between-inspect-and-pin.txt"), "child");
+            Files.setLastModifiedTime(root, FileTime.from(Instant.ofEpochSecond(1_650_000_000L)));
+            return super.pin(path);
+          }
+        };
+
+    try (TargetPaths plan =
+        TargetPaths.preflight(
+            root,
+            List.of("folder/entry.bin"),
+            TargetPolicy.FAIL,
+            IoContext.destination(root, Operation.EXTRACT),
+            actions)) {
+      Files.writeString(folder.resolve("sibling.txt"), "created after preflight");
+      Files.setLastModifiedTime(folder, FileTime.from(Instant.ofEpochSecond(1_700_000_000L)));
+      Files.setLastModifiedTime(root, FileTime.from(Instant.ofEpochSecond(1_700_000_000L)));
+
+      plan.recheckRoot(caller());
+      plan.recheck(folder.resolve("entry.bin"), caller());
+    }
+  }
+
+  /**
+   * Preflight structures provider faults through PathIdentity, folds pin cleanup onto structured
+   * ArchiveExceptions as CLEANUP secondaries, and attaches pin cleanup via addSuppressed on
+   * propagating StopSignals and RuntimeExceptions.
+   */
+  @Test
+  void preflightMapsProviderFaultsAndHandlesPinCleanupOnStructuredAndPropagatingFailures()
+      throws Exception {
+    Path entry = directory.resolve("entry.bin");
+
+    // 1. UnsupportedOperationException -> CAPABILITY (extraction.identity-unavailable) + CLEANUP
+    // secondary
+    var capabilityCleanup = new IOException("pin cleanup after capability failure");
+    var unsupported = new UnsupportedOperationException("no identity");
+    ArchiveException capability =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                TargetPaths.preflight(
+                    directory,
+                    List.of("entry.bin"),
+                    TargetPolicy.FAIL,
+                    IoContext.destination(directory, Operation.EXTRACT),
+                    failingPinCloseActions(
+                        entry,
+                        () -> {
+                          throw unsupported;
+                        },
+                        capabilityCleanup)));
+    assertEquals(FailureKind.CAPABILITY, capability.kind());
+    assertEquals(
+        "extraction.identity-unavailable",
+        capability.primaryFailure().diagnosticIdentifier().orElseThrow());
+    assertSame(unsupported, capability.primaryFailure().cause().orElseThrow());
+    assertEquals(1, capability.secondaryFailures().size());
+    assertEquals(OperationPhase.CLEANUP, capability.secondaryFailures().getFirst().phase());
+    assertEquals(
+        "extraction.pin-cleanup",
+        capability.secondaryFailures().getFirst().diagnosticIdentifier().orElseThrow());
+    assertSame(capabilityCleanup, capability.secondaryFailures().getFirst().cause().orElseThrow());
+    assertEquals(0, capability.getSuppressed().length);
+
+    // 2. SecurityException -> DESTINATION (extraction.destination-io) + CLEANUP secondary
+    var securityCleanup = new IOException("pin cleanup after security failure");
+    var security = new SecurityException("denied");
+    ArchiveException denied =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                TargetPaths.preflight(
+                    directory,
+                    List.of("entry.bin"),
+                    TargetPolicy.FAIL,
+                    IoContext.destination(directory, Operation.EXTRACT),
+                    failingPinCloseActions(
+                        entry,
+                        () -> {
+                          throw security;
+                        },
+                        securityCleanup)));
+    assertEquals(FailureKind.DESTINATION, denied.kind());
+    assertEquals(
+        "extraction.destination-io", denied.primaryFailure().diagnosticIdentifier().orElseThrow());
+    assertSame(security, denied.primaryFailure().cause().orElseThrow());
+    assertEquals(1, denied.secondaryFailures().size());
+    assertSame(securityCleanup, denied.secondaryFailures().getFirst().cause().orElseThrow());
+    assertEquals(0, denied.getSuppressed().length);
+
+    // 3. StopSignal propagates unchanged with pin cleanup attached via addSuppressed
+    var stopCleanup = new IOException("pin cleanup after stop signal");
+    var stopped = new OperationStopped();
+    OperationStopped rethrownStop =
+        assertThrows(
+            OperationStopped.class,
+            () ->
+                TargetPaths.preflight(
+                    directory,
+                    List.of("entry.bin"),
+                    TargetPolicy.FAIL,
+                    IoContext.destination(directory, Operation.EXTRACT),
+                    failingPinCloseActions(
+                        entry,
+                        () -> {
+                          throw stopped;
+                        },
+                        stopCleanup)));
+    assertSame(stopped, rethrownStop);
+    assertArrayEquals(new Throwable[] {stopCleanup}, rethrownStop.getSuppressed());
+
+    // 4. Non-operational RuntimeException propagates unchanged with pin cleanup via addSuppressed
+    var runtimeCleanup = new IOException("pin cleanup after runtime bug");
+    var bug = new IllegalStateException("unexpected bug");
+    IllegalStateException rethrownBug =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                TargetPaths.preflight(
+                    directory,
+                    List.of("entry.bin"),
+                    TargetPolicy.FAIL,
+                    IoContext.destination(directory, Operation.EXTRACT),
+                    failingPinCloseActions(
+                        entry,
+                        () -> {
+                          throw bug;
+                        },
+                        runtimeCleanup)));
+    assertSame(bug, rethrownBug);
+    assertArrayEquals(new Throwable[] {runtimeCleanup}, rethrownBug.getSuppressed());
+  }
+
+  @FunctionalInterface
+  private interface ThrowingInspect {
+    PathIdentity.Snapshot run() throws IOException;
+  }
+
+  private static PublicationTransaction.FileActions failingPinCloseActions(
+      Path failingTarget, ThrowingInspect onTargetInspect, IOException closeFailure) {
+    return new PublicationTransaction.FileActions() {
+      @Override
+      PathIdentity.Snapshot inspect(Path path) throws IOException {
+        if (path.equals(failingTarget)) return onTargetInspect.run();
+        return super.inspect(path);
+      }
+
+      @Override
+      PathIdentity.Pin pin(Path path) throws IOException {
+        PathIdentity.Pin pinned = super.pin(path);
+        return new PathIdentity.Pin() {
+          @Override
+          public PathIdentity.Snapshot snapshot() {
+            return pinned.snapshot();
+          }
+
+          @Override
+          public void close() throws IOException {
+            pinned.close();
+            throw closeFailure;
+          }
+        };
+      }
+    };
   }
 
   /** Requires a changed destination located exactly at {@link #caller()}. */
