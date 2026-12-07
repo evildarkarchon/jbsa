@@ -204,6 +204,31 @@ class ThinApplicationPluginFunctionalTest {
         assertTrue(result.output.contains("rogue.zip"), result.output)
     }
 
+    /** Grants unnamed-module native access to CLI test processes for in-process library execution. */
+    @Test
+    fun `enables native access for in-process CLI tests`() {
+        write(
+            "jbsa-cli/src/test/java/io/github/evildarkarchon/jbsa/cli/NativeAccessTest.java",
+            """
+            package io.github.evildarkarchon.jbsa.cli;
+            import static org.junit.jupiter.api.Assertions.assertFalse;
+            import static org.junit.jupiter.api.Assertions.assertTrue;
+            import org.junit.jupiter.api.Test;
+            final class NativeAccessTest {
+                @Test
+                void testJvmGrantsNativeAccessToUnnamedModule() {
+                    assertFalse(Main.class.getModule().isNamed());
+                    assertTrue(Main.class.getModule().isNativeAccessEnabled());
+                }
+            }
+            """.trimIndent(),
+        )
+
+        val result = run("--write-locks", ":jbsa-cli:test")
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":jbsa-cli:test")?.outcome)
+    }
+
     /** Runs the fixture with the convention-plugin class path and repository verification disabled. */
     private fun run(vararg arguments: String) =
         GradleRunner.create()
