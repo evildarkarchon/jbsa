@@ -78,7 +78,7 @@ class JbsaThinApplicationPlugin : Plugin<Project> {
         project.tasks.named("check") { dependsOn(verification) }
     }
 
-    /** Supplies actual packaged artifacts and external runtime inputs to every CLI test process. */
+    /** Supplies packaged artifacts, unnamed-module native access, and external runtime inputs to CLI tests. */
     private fun configureArtifactBackedTests(project: Project) {
         val cliJar = project.tasks.named("jar", Jar::class.java)
         val libraryProject = project.project(JbsaPublicLibraryIdentity.PROJECT_PATH)
@@ -87,6 +87,8 @@ class JbsaThinApplicationPlugin : Plugin<Project> {
         project.tasks.withType(Test::class.java).configureEach {
             dependsOn(cliJar, libraryJar)
             inputs.files(externalRuntime)
+            // CLI tests run on the unnamed-module class path, where jbsa and LWJGL native bindings live in ALL-UNNAMED.
+            jvmArgs("--enable-native-access=ALL-UNNAMED")
             systemProperty("jbsa.cli.jar", cliJar.get().archiveFile.get().asFile.absolutePath)
             systemProperty("jbsa.library.jar", libraryJar.get().archiveFile.get().asFile.absolutePath)
             systemProperty(
