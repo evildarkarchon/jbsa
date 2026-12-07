@@ -172,6 +172,11 @@ public final class PathIdentity {
     void close() throws IOException;
   }
 
+  /** Returns {@code snapshot}'s detached {@link Entry}, or {@code null} when absent. */
+  public static Entry entryOf(Snapshot snapshot) {
+    return snapshot == null ? null : snapshot.entry();
+  }
+
   /**
    * Returns whether the Windows native provider owns identity. It is chosen by host alone and never
    * falls back: the Windows NIO provider has no file key, so a portable read would only fail later.
@@ -187,26 +192,25 @@ public final class PathIdentity {
    */
   private static <T> T call(ProviderCall<T> action, IoContext context) throws IOException {
     Objects.requireNonNull(context, "context");
-    String capabilityId =
+    FaultIds ids =
         switch (context.role()) {
-          case SOURCE -> "source.identity-unavailable";
-          case DESTINATION -> "extraction.identity-unavailable";
-        };
-    String ioId =
-        switch (context.role()) {
-          case SOURCE -> "source.attributes";
-          case DESTINATION -> "extraction.destination-io";
+          case SOURCE -> new FaultIds("source.identity-unavailable", "source.attributes");
+          case DESTINATION ->
+              new FaultIds("extraction.identity-unavailable", "extraction.destination-io");
         };
     try {
       return action.call();
     } catch (UnsupportedOperationException failure) {
-      throw context.failure(FailureKind.CAPABILITY, capabilityId, failure);
+      throw context.failure(FailureKind.CAPABILITY, ids.capabilityId(), failure);
     } catch (SecurityException failure) {
-      throw context.roleFailure(ioId, failure);
+      throw context.roleFailure(ids.ioId(), failure);
     } catch (IOException failure) {
-      throw context.structure(failure, ioId);
+      throw context.structure(failure, ids.ioId());
     }
   }
+
+  /** Role-derived diagnostic identifiers for identity-provider capability and I/O faults. */
+  private record FaultIds(String capabilityId, String ioId) {}
 
   /** Checked provider action wrapped by {@link #call(ProviderCall, IoContext)}. */
   @FunctionalInterface

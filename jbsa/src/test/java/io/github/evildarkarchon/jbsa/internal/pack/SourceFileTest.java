@@ -343,6 +343,40 @@ final class SourceFileTest {
     assertFalse(failure.getMessage().contains("provider detail"));
   }
 
+  /** Planning attribute failures report PREFLIGHT and the Operation Source location directly. */
+  @Test
+  void rejectsPreflightAttributeFaultAtSourceContext() {
+    Path target = directory.resolve("preflight-attributes-fault.bin");
+
+    IOException ioCause = new IOException("stat failed");
+    ArchiveException ioFailure =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                SourceFile.plan(
+                    target,
+                    path -> {
+                      throw ioCause;
+                    }));
+    assertPreflight(ioFailure, target, FailureKind.SOURCE, "source.attributes");
+    assertSame(ioCause, ioFailure.getCause());
+    assertFalse(ioFailure.getMessage().contains("stat failed"));
+
+    SecurityException securityCause = new SecurityException("denied");
+    ArchiveException securityFailure =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                SourceFile.plan(
+                    target,
+                    path -> {
+                      throw securityCause;
+                    }));
+    assertPreflight(securityFailure, target, FailureKind.SOURCE, "source.attributes");
+    assertSame(securityCause, securityFailure.getCause());
+    assertFalse(securityFailure.getMessage().contains("denied"));
+  }
+
   /**
    * A provider-observed late indirection is rejected before the borrowed handle reaches a reader.
    */
@@ -436,6 +470,7 @@ final class SourceFileTest {
     Path unnormalized = directory.resolve("nested/../from-snapshot.bin");
 
     SourceFile planned = SourceFile.fromSnapshot(unnormalized, preflight);
+    assertEquals(source.toAbsolutePath().normalize(), planned.path());
     assertEquals(3L, planned.size());
     byte[] actual =
         planned.consume(
@@ -546,6 +581,8 @@ final class SourceFileTest {
     assertEquals(OptionalLong.empty(), location.entryOrdinal());
     Diagnostic diagnostic = failure.diagnostics().getFirst();
     assertEquals(OperationPhase.PREFLIGHT, diagnostic.phase());
+    assertEquals(Optional.of(normalized), diagnostic.location().archive());
+    assertEquals(Optional.empty(), diagnostic.location().artifact());
     assertEquals(OptionalLong.empty(), diagnostic.location().entryOrdinal());
   }
 

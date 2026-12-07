@@ -72,6 +72,11 @@ final class SourceFile {
     return new SourceFile(absolute, snapshot, PathIdentity::inspect);
   }
 
+  /** Returns the normalized absolute source path recorded during planning. */
+  Path path() {
+    return path;
+  }
+
   /** Returns the expected byte length recorded during planning. */
   long size() {
     return snapshot.size();

@@ -56,7 +56,7 @@ public final class PackSources {
         Path path = named.path().toAbsolutePath().normalize();
         rejectOutput(path, request.destination(), IoContext.source(path, Operation.PACK));
         admit(
-            loose(named.name(), path, SourceFile.plan(path), encoding),
+            loose(named.name(), SourceFile.plan(path), encoding),
             overlay,
             request,
             operation,
@@ -87,7 +87,7 @@ public final class PackSources {
           ArchiveDetection detection = BethesdaArchives.standard().detect(path);
           if (detection.status() == DetectionStatus.UNRECOGNIZED) {
             admit(
-                loose(path.getFileName().toString(), path, stable, encoding),
+                loose(path.getFileName().toString(), stable, encoding),
                 overlay,
                 request,
                 operation,
@@ -185,7 +185,6 @@ public final class PackSources {
               Entry entry =
                   loose(
                       root.relativize(file).toString(),
-                      file,
                       SourceFile.fromSnapshot(file, current),
                       encoding);
               // Count candidates before retaining them, even if a later overlay replaces
@@ -251,7 +250,7 @@ public final class PackSources {
   }
 
   /** Wraps one planned loose source with revalidated, bounded, deny-write consumption. */
-  private static Entry loose(String name, Path path, SourceFile source, Charset encoding)
+  private static Entry loose(String name, SourceFile source, Charset encoding)
       throws ArchiveException {
     return entry(
         name,
@@ -263,7 +262,7 @@ public final class PackSources {
                   return null;
                 },
                 processing),
-        IoContext.source(path.toAbsolutePath().normalize(), Operation.PACK),
+        IoContext.source(source.path(), Operation.PACK),
         encoding);
   }
 

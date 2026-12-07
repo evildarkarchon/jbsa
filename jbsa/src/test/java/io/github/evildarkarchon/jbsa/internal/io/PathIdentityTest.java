@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -39,6 +40,8 @@ final class PathIdentityTest {
 
     PathIdentity.Snapshot snapshot = new PathIdentity.Snapshot(entry, 42L, epoch);
     assertSame(entry, snapshot.entry());
+    assertSame(entry, PathIdentity.entryOf(snapshot));
+    assertNull(PathIdentity.entryOf(null));
     assertEquals("key", snapshot.identity());
     assertFalse(snapshot.directory());
     assertTrue(snapshot.regular());
@@ -169,203 +172,74 @@ final class PathIdentityTest {
       String ioId,
       boolean sourceRole) {
     // UnsupportedOperationException -> CAPABILITY
-    var unsupported = new UnsupportedOperationException("no file key");
-    ArchiveException capInspect =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw unsupported;
-                    },
-                    path,
-                    context));
-    assertMapped(
-        capInspect, FailureKind.CAPABILITY, capabilityId, context, sourceRole, unsupported);
-    ArchiveException capPin =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw unsupported;
-                    },
-                    path,
-                    context));
-    assertMapped(capPin, FailureKind.CAPABILITY, capabilityId, context, sourceRole, unsupported);
+    assertBothMapped(
+        new UnsupportedOperationException("no file key"),
+        path,
+        context,
+        FailureKind.CAPABILITY,
+        capabilityId,
+        sourceRole);
 
     // SecurityException -> role failure
-    var security = new SecurityException("denied");
-    ArchiveException secInspect =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw security;
-                    },
-                    path,
-                    context));
-    assertMapped(secInspect, roleKind, ioId, context, sourceRole, security);
-    ArchiveException secPin =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw security;
-                    },
-                    path,
-                    context));
-    assertMapped(secPin, roleKind, ioId, context, sourceRole, security);
+    assertBothMapped(new SecurityException("denied"), path, context, roleKind, ioId, sourceRole);
 
     // Raw IOException -> role failure via IoContext.structure
-    var io = new IOException("disk fault");
-    ArchiveException ioInspect =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw io;
-                    },
-                    path,
-                    context));
-    assertMapped(ioInspect, roleKind, ioId, context, sourceRole, io);
-    ArchiveException ioPin =
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw io;
-                    },
-                    path,
-                    context));
-    assertMapped(ioPin, roleKind, ioId, context, sourceRole, io);
+    assertBothMapped(new IOException("disk fault"), path, context, roleKind, ioId, sourceRole);
 
     // StopSignal (both OperationStopped and WorkerStopped) rethrows unchanged
-    OperationStopped opStopped = new OperationStopped();
-    assertSame(
-        opStopped,
-        assertThrows(
-            OperationStopped.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw opStopped;
-                    },
-                    path,
-                    context)));
-    assertSame(
-        opStopped,
-        assertThrows(
-            OperationStopped.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw opStopped;
-                    },
-                    path,
-                    context)));
-
-    WorkerStopped workerStopped = new WorkerStopped();
-    assertSame(
-        workerStopped,
-        assertThrows(
-            WorkerStopped.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw workerStopped;
-                    },
-                    path,
-                    context)));
-    assertSame(
-        workerStopped,
-        assertThrows(
-            WorkerStopped.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw workerStopped;
-                    },
-                    path,
-                    context)));
+    assertBothRethrown(new OperationStopped(), OperationStopped.class, path, context);
+    assertBothRethrown(new WorkerStopped(), WorkerStopped.class, path, context);
 
     // ArchiveException passes through unchanged
     ArchiveException existing = context.failure(FailureKind.POLICY, "custom.policy-failure", null);
-    assertSame(
-        existing,
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw existing;
-                    },
-                    path,
-                    context)));
-    assertSame(
-        existing,
-        assertThrows(
-            ArchiveException.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw existing;
-                    },
-                    path,
-                    context)));
+    assertBothRethrown(existing, ArchiveException.class, path, context);
 
     // Non-operational RuntimeException and Error propagate untouched
-    var bug = new IllegalStateException("programming bug");
-    assertSame(
-        bug,
-        assertThrows(
-            IllegalStateException.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw bug;
-                    },
-                    path,
-                    context)));
-    assertSame(
-        bug,
-        assertThrows(
-            IllegalStateException.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw bug;
-                    },
-                    path,
-                    context)));
+    assertBothRethrown(
+        new IllegalStateException("programming bug"), IllegalStateException.class, path, context);
+    assertBothRethrown(
+        new AssertionError("invariant violated"), AssertionError.class, path, context);
+  }
 
-    var error = new AssertionError("invariant violated");
-    assertSame(
-        error,
+  private static void assertBothMapped(
+      Throwable injected,
+      Path path,
+      IoContext context,
+      FailureKind expectedKind,
+      String expectedId,
+      boolean sourceRole) {
+    assertBothThrow(
+        injected,
+        ArchiveException.class,
+        path,
+        context,
+        failure -> assertMapped(failure, expectedKind, expectedId, context, sourceRole, injected));
+  }
+
+  private static <T extends Throwable> void assertBothRethrown(
+      T injected, Class<T> expectedType, Path path, IoContext context) {
+    assertBothThrow(injected, expectedType, path, context, thrown -> assertSame(injected, thrown));
+  }
+
+  private static <T extends Throwable> void assertBothThrow(
+      Throwable injected,
+      Class<T> expectedType,
+      Path path,
+      IoContext context,
+      Consumer<T> assertion) {
+    assertion.accept(
         assertThrows(
-            AssertionError.class,
-            () ->
-                PathIdentity.inspect(
-                    p -> {
-                      throw error;
-                    },
-                    path,
-                    context)));
-    assertSame(
-        error,
+            expectedType, () -> PathIdentity.inspect(p -> throwFailure(injected), path, context)));
+    assertion.accept(
         assertThrows(
-            AssertionError.class,
-            () ->
-                PathIdentity.pin(
-                    p -> {
-                      throw error;
-                    },
-                    path,
-                    context)));
+            expectedType, () -> PathIdentity.pin(p -> throwFailure(injected), path, context)));
+  }
+
+  private static <R> R throwFailure(Throwable failure) throws IOException {
+    if (failure instanceof IOException io) throw io;
+    if (failure instanceof RuntimeException runtime) throw runtime;
+    if (failure instanceof Error error) throw error;
+    throw new AssertionError("Unexpected checked throwable in test", failure);
   }
 
   private static void assertMapped(

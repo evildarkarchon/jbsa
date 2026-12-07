@@ -790,8 +790,7 @@ public final class PublicationTransaction {
       }
       // Readback needs a closed write handle under Windows sharing rules, but must precede commit.
       part.writer.validate(part.staged);
-      PathIdentity.Snapshot staged = files.inspect(part.staged);
-      part.stagedIdentity = staged == null ? null : staged.entry();
+      part.stagedIdentity = PathIdentity.entryOf(files.inspect(part.staged));
       return size;
     }
 
@@ -899,8 +898,8 @@ public final class PublicationTransaction {
         // Readback and identity inspection happen after the write handle closes on Windows.
         part.writer.validate(part.staged);
         // On this worker thread too, identity reads go through the (thread-safe) fault seam.
-        PathIdentity.Snapshot staged = files.inspect(part.staged);
-        StagedResult result = new StagedResult(size, staged == null ? null : staged.entry());
+        StagedResult result =
+            new StagedResult(size, PathIdentity.entryOf(files.inspect(part.staged)));
         handleAndValidationClosed = true;
         return result;
       } catch (IOException failure) {
@@ -1003,7 +1002,7 @@ public final class PublicationTransaction {
           recheck(part, true);
           if (part.state == ArtifactState.PUBLISHED) {
             var current = files.inspect(part.target);
-            if (!Objects.equals(current == null ? null : current.entry(), part.stagedIdentity)) {
+            if (!Objects.equals(PathIdentity.entryOf(current), part.stagedIdentity)) {
               part.state = current == null ? ArtifactState.MISSING : ArtifactState.UNCHANGED;
               throw context().roleFailure("destination.changed-during-rollback", null);
             }
@@ -1012,7 +1011,7 @@ public final class PublicationTransaction {
           }
           if (part.backedUp) {
             var backup = files.inspect(part.backup);
-            if (!Objects.equals(part.backupIdentity, backup == null ? null : backup.entry())) {
+            if (!Objects.equals(part.backupIdentity, PathIdentity.entryOf(backup))) {
               throw context().roleFailure("destination.changed-backup", null);
             }
             files.move(part.backup, part.target);
