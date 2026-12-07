@@ -16,6 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 
 /** No-follow Windows file identities and handles that prevent directory replacement. */
 public final class WindowsPathIdentity {
@@ -28,6 +30,9 @@ public final class WindowsPathIdentity {
   private static final int DIRECTORY_ATTRIBUTE = 0x10;
   private static final int REPARSE_ATTRIBUTE = 0x400;
   private static final int DEVICE_ATTRIBUTE = 0x40;
+  private static final long WINDOWS_EPOCH_OFFSET_SECONDS = 11_644_473_600L;
+  private static final long TICKS_PER_SECOND = 10_000_000L;
+  private static final long NANOS_PER_TICK = 100L;
 
   private WindowsPathIdentity() {}
 
@@ -251,12 +256,34 @@ public final class WindowsPathIdentity {
       int flags = attributes.get(JAVA_INT, 0);
       boolean directory = (flags & DIRECTORY_ATTRIBUTE) != 0;
       boolean indirection = (flags & REPARSE_ATTRIBUTE) != 0;
+      // BY_HANDLE_FILE_INFORMATION is 4-byte aligned: read 32-bit fields rather than unaligned
+      // 64-bit loads. ftLastWriteTime sits at offsets 20 (low) and 24 (high); nFileSizeHigh/Low
+      // sit at offsets 32 and 36.
+      long lastWriteTicks =
+          (Integer.toUnsignedLong(attributes.get(JAVA_INT, 24)) << 32)
+              | Integer.toUnsignedLong(attributes.get(JAVA_INT, 20));
+      long secondsSince1601 = Long.divideUnsigned(lastWriteTicks, TICKS_PER_SECOND);
+      long remainderTicks = Long.remainderUnsigned(lastWriteTicks, TICKS_PER_SECOND);
+      FileTime lastModified =
+          FileTime.from(
+              Instant.ofEpochSecond(
+                  secondsSince1601 - WINDOWS_EPOCH_OFFSET_SECONDS,
+                  remainderTicks * NANOS_PER_TICK));
+      long size =
+          (Integer.toUnsignedLong(attributes.get(JAVA_INT, 32)) << 32)
+              | Integer.toUnsignedLong(attributes.get(JAVA_INT, 36));
+      if (size < 0) {
+        throw new IOException("Windows entry size exceeds signed 64-bit length");
+      }
       return new PathIdentity.Snapshot(
-          new Identity(
-              fileId.get(JAVA_LONG, 0), fileId.get(JAVA_LONG, 8), fileId.get(JAVA_LONG, 16)),
-          directory,
-          !directory && !indirection && (flags & DEVICE_ATTRIBUTE) == 0,
-          indirection);
+          new PathIdentity.Entry(
+              new Identity(
+                  fileId.get(JAVA_LONG, 0), fileId.get(JAVA_LONG, 8), fileId.get(JAVA_LONG, 16)),
+              directory,
+              !directory && !indirection && (flags & DEVICE_ATTRIBUTE) == 0,
+              indirection),
+          size,
+          lastModified);
     }
 
     /** Closes exactly one owned handle and preserves native failure details only in the cause. */

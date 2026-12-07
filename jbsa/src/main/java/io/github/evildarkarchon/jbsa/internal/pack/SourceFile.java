@@ -7,36 +7,28 @@ import io.github.evildarkarchon.jbsa.internal.io.ArchiveInput;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
 import io.github.evildarkarchon.jbsa.internal.io.PathIdentity;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.FileTime;
 import java.util.Objects;
 import java.util.Optional;
 
 /**
  * A no-handle loose-source plan, consumed under a revalidated deny-write/delete lifetime.
  *
- * <p>The Windows NIO provider's absent file key is supplied by the native no-follow identity
- * adapter; other default-filesystem hosts use the portable {@link PathIdentity} identity, not the
- * bare reusable file key. Providers without stable identity fail closed; timestamps never
- * substitute for identity.
+ * <p>Observations come from a single atomic {@link PathIdentity.Snapshot} read: native no-follow
+ * identity and metadata on the qualified Windows baseline, and portable no-follow attributes plus
+ * birth-time-disambiguated file keys elsewhere. Providers without stable identity fail closed;
+ * timestamps never substitute for identity.
  */
 final class SourceFile {
   private final Path path;
-  private final Object fileKey;
-  private final long size;
-  private final FileTime lastModified;
-  private final AttributeReader attributeReader;
+  private final PathIdentity.Snapshot snapshot;
+  private final PathIdentity.Inspector inspector;
 
   /** Retains only detached source identity and expected metadata, never a backing handle. */
-  private SourceFile(Path path, BasicFileAttributes attributes, AttributeReader attributeReader) {
+  private SourceFile(Path path, PathIdentity.Snapshot snapshot, PathIdentity.Inspector inspector) {
     this.path = path;
-    fileKey = attributes.fileKey();
-    size = attributes.size();
-    lastModified = attributes.lastModifiedTime();
-    this.attributeReader = attributeReader;
+    this.snapshot = snapshot;
+    this.inspector = inspector;
   }
 
   /**
@@ -46,87 +38,48 @@ final class SourceFile {
    * @throws IOException only a stop signal, which the structuring entry hands back unchanged
    */
   static SourceFile plan(Path path) throws IOException {
-    return plan(path, SourceFile::nativeAttributes);
-  }
-
-  /**
-   * Binds NIO length/time metadata to the same {@link PathIdentity} no-follow identity before and
-   * after it. Off Windows this is the portable identity, whose birth time tells a recreated file
-   * apart from the original even when POSIX hands it the same inode, length, and timestamp.
-   */
-  private static BasicFileAttributes nativeAttributes(Path path, IoContext context)
-      throws IOException {
-    BasicFileAttributes attributes =
-        Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-    if (path.getFileSystem() != java.nio.file.FileSystems.getDefault()) return attributes;
-    PathIdentity.Snapshot before = PathIdentity.inspect(path);
-    attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-    PathIdentity.Snapshot after = PathIdentity.inspect(path);
-    if (before == null || !before.equals(after)) throw context.roleFailure("source.changed", null);
-    return new NativeAttributes(attributes, before);
-  }
-
-  /** Keeps native identity and reparse classification with the corresponding NIO timestamps. */
-  private record NativeAttributes(BasicFileAttributes attributes, PathIdentity.Snapshot nativeInfo)
-      implements BasicFileAttributes {
-    @Override
-    public FileTime lastModifiedTime() {
-      return attributes.lastModifiedTime();
-    }
-
-    @Override
-    public FileTime lastAccessTime() {
-      return attributes.lastAccessTime();
-    }
-
-    @Override
-    public FileTime creationTime() {
-      return attributes.creationTime();
-    }
-
-    @Override
-    public boolean isRegularFile() {
-      return nativeInfo.regular();
-    }
-
-    @Override
-    public boolean isDirectory() {
-      return nativeInfo.directory();
-    }
-
-    @Override
-    public boolean isSymbolicLink() {
-      return nativeInfo.indirection();
-    }
-
-    @Override
-    public boolean isOther() {
-      return !isRegularFile() && !isDirectory() && !isSymbolicLink();
-    }
-
-    @Override
-    public long size() {
-      return attributes.size();
-    }
-
-    @Override
-    public Object fileKey() {
-      return nativeInfo.identity();
-    }
+    return plan(path, PathIdentity::inspect);
   }
 
   /** Supplies an internal no-follow identity provider for deterministic validation fault tests. */
-  static SourceFile plan(Path path, AttributeReader attributeReader) throws IOException {
+  static SourceFile plan(Path path, PathIdentity.Inspector inspector) throws IOException {
     Path absolute = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
-    Objects.requireNonNull(attributeReader, "attributeReader");
+    Objects.requireNonNull(inspector, "inspector");
     IoContext context = IoContext.source(absolute, Operation.PACK);
-    return new SourceFile(
-        absolute, attributes(absolute, context, attributeReader), attributeReader);
+    PathIdentity.Snapshot snapshot = PathIdentity.inspect(inspector, absolute, context);
+    if (snapshot == null) {
+      throw context.roleFailure("source.attributes", null);
+    }
+    if (snapshot.indirection() || !snapshot.regular()) {
+      throw context.roleFailure("source.not-regular", null);
+    }
+    return new SourceFile(absolute, snapshot, inspector);
+  }
+
+  /**
+   * Creates a source plan from a regular, non-indirection snapshot already observed during
+   * preflight without re-inspecting the filesystem.
+   *
+   * @throws IllegalArgumentException if {@code snapshot} is not a regular file or is an indirection
+   */
+  static SourceFile fromSnapshot(Path path, PathIdentity.Snapshot snapshot) {
+    Path absolute = Objects.requireNonNull(path, "path").toAbsolutePath().normalize();
+    Objects.requireNonNull(snapshot, "snapshot");
+    if (snapshot.indirection() || !snapshot.regular()) {
+      throw new IllegalArgumentException(
+          "Source snapshot must describe a regular file without indirection");
+    }
+    return new SourceFile(absolute, snapshot, PathIdentity::inspect);
+  }
+
+  /** Returns the normalized absolute source path recorded during planning. */
+  Path path() {
+    return path;
   }
 
   /** Returns the expected byte length recorded during planning. */
   long size() {
-    return size;
+    return snapshot.size();
   }
 
   /**
@@ -149,7 +102,7 @@ final class SourceFile {
     try (ArchiveInput input = ArchiveInput.openSource(context)) {
       // Rechecking under the denial closes the metadata-check/open race without following links.
       revalidate(context);
-      if (input.size() != size) {
+      if (input.size() != snapshot.size()) {
         throw context.roleFailure("source.changed", null);
       }
       T result = reader.read(input);
@@ -173,39 +126,18 @@ final class SourceFile {
     }
   }
 
-  /** Rejects replacement, size changes, or modified content before admitting the next phase. */
+  /** Rejects vanishing, replacement, size changes, or modified content before the next phase. */
   private void revalidate(IoContext context) throws IOException {
-    BasicFileAttributes current = attributes(path, context, attributeReader);
-    if (!fileKey.equals(current.fileKey())
-        || size != current.size()
-        || !lastModified.equals(current.lastModifiedTime())) {
+    PathIdentity.Snapshot current = PathIdentity.inspect(inspector, path, context);
+    if (current == null) {
       throw context.roleFailure("source.changed", null);
     }
-  }
-
-  /**
-   * Obtains no-follow classification and a stable identity, preserving provider detail as cause.
-   */
-  private static BasicFileAttributes attributes(
-      Path path, IoContext context, AttributeReader attributeReader) throws IOException {
-    BasicFileAttributes attributes;
-    try {
-      attributes = attributeReader.read(path, context);
-    } catch (UnsupportedOperationException cause) {
-      throw context.failure(FailureKind.CAPABILITY, "source.identity-unavailable", cause);
-    } catch (SecurityException cause) {
-      throw context.roleFailure("source.attributes", cause);
-    } catch (IOException cause) {
-      // A structured identity check, such as a source changed while it was read, keeps its own.
-      throw context.structure(cause, "source.attributes");
-    }
-    if (attributes.isSymbolicLink() || attributes.isOther() || !attributes.isRegularFile()) {
+    if (current.indirection() || !current.regular()) {
       throw context.roleFailure("source.not-regular", null);
     }
-    if (attributes.fileKey() == null) {
-      throw context.failure(FailureKind.CAPABILITY, "source.identity-unavailable", null);
+    if (!snapshot.equals(current)) {
+      throw context.roleFailure("source.changed", null);
     }
-    return attributes;
   }
 
   /** A synchronous bounded consumption step borrowing one source handle. */
@@ -213,12 +145,5 @@ final class SourceFile {
   interface Reader<T> {
     /** Returns the consumption result without retaining the input beyond this invocation. */
     T read(ArchiveInput input) throws IOException;
-  }
-
-  /** A non-exported no-follow attribute boundary for qualified providers and fault tests. */
-  @FunctionalInterface
-  interface AttributeReader {
-    /** Returns detached identity and metadata without following the final path component. */
-    BasicFileAttributes read(Path path, IoContext context) throws IOException;
   }
 }

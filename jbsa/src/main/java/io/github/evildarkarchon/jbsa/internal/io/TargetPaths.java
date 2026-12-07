@@ -39,7 +39,7 @@ public final class TargetPaths implements AutoCloseable {
   private final boolean existingRoot;
   private final List<Path> targets;
   private final Set<Path> targetSet;
-  private final Map<Path, PathIdentity.Snapshot> expected = new HashMap<>();
+  private final Map<Path, PathIdentity.Entry> expected = new HashMap<>();
   private final Map<Path, List<Path>> directoryAliases = new HashMap<>();
   private final Path pinnedPath;
   private final PathIdentity.Pin pin;
@@ -67,7 +67,7 @@ public final class TargetPaths implements AutoCloseable {
     this.pin = pin;
     this.context = context;
     this.files = files;
-    expected.put(pinnedPath, pin.snapshot());
+    expected.put(pinnedPath, pin.snapshot().entry());
   }
 
   /**
@@ -125,24 +125,24 @@ public final class TargetPaths implements AutoCloseable {
 
     PathIdentity.Pin pin = null;
     try {
-      PathIdentity.Snapshot rootState = files.inspect(absolute);
+      PathIdentity.Snapshot rootState = PathIdentity.inspect(files::inspect, absolute, context);
       boolean exists = rootState != null;
       Path pinnedPath = exists ? absolute : absolute.getParent();
       if (pinnedPath == null) {
         throw context.roleFailure("extraction.parent-unavailable", null);
       }
-      pin = files.pin(pinnedPath);
+      pin = PathIdentity.pin(files::pin, pinnedPath, context);
       if (pin.snapshot().indirection() || !pin.snapshot().directory()) {
         throw context.failure(FailureKind.POLICY, "extraction.unsafe-directory", null);
       }
-      if (exists && !rootState.equals(pin.snapshot())) {
+      if (exists && !rootState.entry().equals(pin.snapshot().entry())) {
         throw context.roleFailure("extraction.destination-changed", null);
       }
       TargetPaths plan =
           new TargetPaths(absolute, exists, targets, pinnedPath, pin, context, files);
       if (!exists) {
         // A root that appeared between inspection and pinning is an unexpected mutation.
-        if (files.inspect(absolute) != null) {
+        if (plan.inspect(absolute) != null) {
           throw context.roleFailure("extraction.destination-changed", null);
         }
         plan.expected.put(absolute, null);
@@ -150,7 +150,7 @@ public final class TargetPaths implements AutoCloseable {
       Set<Object> targetIdentities = new HashSet<>();
       for (Path target : targets) {
         plan.inspectTarget(target, policy);
-        PathIdentity.Snapshot state = plan.expected.get(target);
+        PathIdentity.Entry state = plan.expected.get(target);
         // Different path spellings, including short-name aliases, may still name one file.
         if (state != null && !targetIdentities.add(state.identity())) {
           throw context.failure(FailureKind.POLICY, "extraction.name-collision", null);
@@ -168,17 +168,7 @@ public final class TargetPaths implements AutoCloseable {
           cleanupFailure = cleanup;
         }
       }
-      ArchiveException primary = null;
-      if (failure instanceof UnsupportedOperationException capability) {
-        primary =
-            context.failure(FailureKind.CAPABILITY, "extraction.identity-unavailable", capability);
-      } else if (failure instanceof SecurityException denied) {
-        primary = context.roleFailure("extraction.destination-io", denied);
-      } else if (failure instanceof IOException io) {
-        // The pin is already released, so a stop the entry rethrows strands nothing.
-        primary = context.structure(io, "extraction.destination-io");
-      }
-      if (primary != null) {
+      if (failure instanceof ArchiveException primary) {
         if (cleanupFailure == null) throw primary;
         List<Failure> secondary = new ArrayList<>(primary.secondaryFailures());
         secondary.add(
@@ -195,9 +185,13 @@ public final class TargetPaths implements AutoCloseable {
             primary.assessment(),
             secondary);
       }
-      // VM/programming faults have no structured operation outcome; preserve their cleanup detail
-      // only on the raw throwable. Operational failures above never duplicate secondary causes.
+      // Stop signals and VM/programming faults have no structured operation outcome here; preserve
+      // their cleanup detail only on the raw throwable. Operational failures above never duplicate
+      // secondary causes.
       if (cleanupFailure != null) failure.addSuppressed(cleanupFailure);
+      if (failure instanceof IOException io) {
+        throw io;
+      }
       if (failure instanceof Error error) {
         throw error;
       }
@@ -288,7 +282,7 @@ public final class TargetPaths implements AutoCloseable {
     // Known short-name aliases share operation-owned growth, while unrelated paths retain their
     // original expected state and must still fail revalidation if another actor creates them.
     for (Path alias : directoryAliases.getOrDefault(path, List.of(path))) {
-      expected.put(alias, state);
+      expected.put(alias, state.entry());
     }
   }
 
@@ -424,11 +418,11 @@ public final class TargetPaths implements AutoCloseable {
   private void inspectTarget(Path target, TargetPolicy policy) throws IOException {
     boolean absentParent = !existingRoot;
     for (Path parent : descendants(target.getParent())) {
-      PathIdentity.Snapshot state;
+      PathIdentity.Entry state;
       if (expected.containsKey(parent)) {
         state = expected.get(parent);
       } else {
-        state = absentParent ? null : inspect(parent);
+        state = PathIdentity.entryOf(absentParent ? null : inspect(parent));
         expected.put(parent, state);
       }
       if (state != null && (state.indirection() || !state.directory())) {
@@ -436,7 +430,7 @@ public final class TargetPaths implements AutoCloseable {
       }
       absentParent = state == null;
     }
-    PathIdentity.Snapshot state = absentParent ? null : inspect(target);
+    PathIdentity.Entry state = PathIdentity.entryOf(absentParent ? null : inspect(target));
     if (state != null && (state.indirection() || !state.regular())) {
       throw context.failure(FailureKind.POLICY, "extraction.unsafe-target", null);
     }
@@ -462,8 +456,11 @@ public final class TargetPaths implements AutoCloseable {
    * locating a mismatch or read failure at {@code location}.
    */
   private void verify(Path path, IoContext location) throws IOException {
-    if (!expected.containsKey(path)
-        || !Objects.equals(expected.get(path), inspect(path, location))) {
+    if (!expected.containsKey(path)) {
+      throw location.roleFailure("extraction.destination-changed", null);
+    }
+    PathIdentity.Entry actual = PathIdentity.entryOf(inspect(path, location));
+    if (!Objects.equals(expected.get(path), actual)) {
       throw location.roleFailure("extraction.destination-changed", null);
     }
   }
@@ -478,15 +475,7 @@ public final class TargetPaths implements AutoCloseable {
    * located at {@code location}.
    */
   private PathIdentity.Snapshot inspect(Path path, IoContext location) throws IOException {
-    try {
-      return files.inspect(path);
-    } catch (UnsupportedOperationException failure) {
-      throw location.failure(FailureKind.CAPABILITY, "extraction.identity-unavailable", failure);
-    } catch (SecurityException failure) {
-      throw location.roleFailure("extraction.destination-io", failure);
-    } catch (IOException failure) {
-      throw location.structure(failure, "extraction.destination-io");
-    }
+    return PathIdentity.inspect(files::inspect, path, location);
   }
 
   /**

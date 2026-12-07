@@ -9,6 +9,7 @@ import io.github.evildarkarchon.jbsa.FailureKind;
 import io.github.evildarkarchon.jbsa.Operation;
 import io.github.evildarkarchon.jbsa.OperationPhase;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
+import io.github.evildarkarchon.jbsa.internal.io.PathIdentity;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -16,7 +17,6 @@ import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -69,6 +69,20 @@ final class SourceFileTest {
     assertProcessing(failure, source, 2, FailureKind.SOURCE, "source.changed");
   }
 
+  /** A planned loose file deleted before consumption is reported as a mid-operation change. */
+  @Test
+  void rejectsVanishedSourceBeforeConsumption() throws Exception {
+    Path source = directory.resolve("vanished.bin");
+    Files.write(source, new byte[] {1, 2, 3});
+    SourceFile planned = SourceFile.plan(source);
+    Files.delete(source);
+    ArchiveException failure =
+        assertThrows(
+            ArchiveException.class,
+            () -> planned.consume(input -> fail("Must not read"), processing(source, 18)));
+    assertProcessing(failure, source, 18, FailureKind.SOURCE, "source.changed");
+  }
+
   /** A new file at the same path cannot reuse a plan even when size and timestamp match. */
   @Test
   void rejectsReplacementWithMatchingMetadata() throws Exception {
@@ -76,8 +90,7 @@ final class SourceFileTest {
     Files.write(source, new byte[] {1});
     FileTime modified = Files.getLastModifiedTime(source);
     AtomicReference<Object> identity = new AtomicReference<>("original");
-    SourceFile planned =
-        SourceFile.plan(source, (path, context) -> attributes(path, identity.get()));
+    SourceFile planned = SourceFile.plan(source, path -> snapshot(path, identity.get()));
     Files.move(source, directory.resolve("original.bin"));
     Files.write(source, new byte[] {2});
     Files.setLastModifiedTime(source, modified);
@@ -234,6 +247,15 @@ final class SourceFileTest {
         directory,
         FailureKind.SOURCE,
         "source.not-regular");
+    Path link = directory.resolve("indirection.bin");
+    PathIdentity.Snapshot linkSnapshot =
+        new PathIdentity.Snapshot(
+            new PathIdentity.Entry("link", false, false, true), 0L, FileTime.fromMillis(1_000));
+    assertPreflight(
+        assertThrows(ArchiveException.class, () -> SourceFile.plan(link, path -> linkSnapshot)),
+        link,
+        FailureKind.SOURCE,
+        "source.not-regular");
     Path source = directory.resolve("became-directory");
     Files.write(source, new byte[0]);
     SourceFile planned = knownPlan(source);
@@ -286,8 +308,7 @@ final class SourceFileTest {
     Path source = directory.resolve("changed-during-consumption.bin");
     Files.write(source, new byte[] {1});
     AtomicReference<Object> identity = new AtomicReference<>("original");
-    SourceFile planned =
-        SourceFile.plan(source, (path, context) -> attributes(path, identity.get()));
+    SourceFile planned = SourceFile.plan(source, path -> snapshot(path, identity.get()));
     ArchiveException failure =
         assertThrows(
             ArchiveException.class,
@@ -314,12 +335,46 @@ final class SourceFileTest {
             () ->
                 SourceFile.plan(
                     target,
-                    (path, context) -> {
+                    path -> {
                       throw cause;
                     }));
     assertPreflight(failure, target, FailureKind.CAPABILITY, "source.identity-unavailable");
     assertSame(cause, failure.getCause());
     assertFalse(failure.getMessage().contains("provider detail"));
+  }
+
+  /** Planning attribute failures report PREFLIGHT and the Operation Source location directly. */
+  @Test
+  void rejectsPreflightAttributeFaultAtSourceContext() {
+    Path target = directory.resolve("preflight-attributes-fault.bin");
+
+    IOException ioCause = new IOException("stat failed");
+    ArchiveException ioFailure =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                SourceFile.plan(
+                    target,
+                    path -> {
+                      throw ioCause;
+                    }));
+    assertPreflight(ioFailure, target, FailureKind.SOURCE, "source.attributes");
+    assertSame(ioCause, ioFailure.getCause());
+    assertFalse(ioFailure.getMessage().contains("stat failed"));
+
+    SecurityException securityCause = new SecurityException("denied");
+    ArchiveException securityFailure =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                SourceFile.plan(
+                    target,
+                    path -> {
+                      throw securityCause;
+                    }));
+    assertPreflight(securityFailure, target, FailureKind.SOURCE, "source.attributes");
+    assertSame(securityCause, securityFailure.getCause());
+    assertFalse(securityFailure.getMessage().contains("denied"));
   }
 
   /**
@@ -331,14 +386,7 @@ final class SourceFileTest {
     Files.write(source, new byte[] {1});
     AtomicReference<Boolean> indirection = new AtomicReference<>(false);
     SourceFile planned =
-        SourceFile.plan(
-            source,
-            (path, context) ->
-                new IdentifiedAttributes(
-                    Files.readAttributes(
-                        path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS),
-                    "original",
-                    indirection.get()));
+        SourceFile.plan(source, path -> snapshot(path, "original", indirection.get()));
     indirection.set(true);
     ArchiveException failure =
         assertThrows(
@@ -358,11 +406,11 @@ final class SourceFileTest {
     SourceFile planned =
         SourceFile.plan(
             source,
-            (path, context) -> {
+            path -> {
               Throwable injected = fault.get();
               if (injected instanceof IOException io) throw io;
               if (injected instanceof RuntimeException runtime) throw runtime;
-              return attributes(path, "original");
+              return snapshot(path, "original");
             });
 
     IOException ioCause = new IOException("stat failed");
@@ -392,13 +440,12 @@ final class SourceFileTest {
     Path source = directory.resolve("identity-lost.bin");
     Files.write(source, new byte[] {1});
     AtomicBoolean unsupported = new AtomicBoolean();
-    AtomicReference<Object> identity = new AtomicReference<>("original");
     SourceFile planned =
         SourceFile.plan(
             source,
-            (path, context) -> {
+            path -> {
               if (unsupported.get()) throw new UnsupportedOperationException("no-follow lost");
-              return attributes(path, identity.get());
+              return snapshot(path, "original");
             });
 
     unsupported.set(true);
@@ -408,15 +455,70 @@ final class SourceFileTest {
             () -> planned.consume(input -> fail("Must not read"), processing(source, 14)));
     assertProcessing(
         unsupportedFailure, source, 14, FailureKind.CAPABILITY, "source.identity-unavailable");
+  }
 
-    unsupported.set(false);
-    identity.set(null);
-    ArchiveException nullKeyFailure =
+  /**
+   * Planning from a preflight snapshot normalizes the path, avoids extra inspection, and still
+   * revalidates before consumption.
+   */
+  @Test
+  void fromSnapshotConsumesUnchangedNormalizedSourceAndDetectsChanges() throws Exception {
+    Path source = directory.resolve("from-snapshot.bin");
+    Files.write(source, new byte[] {7, 8, 9});
+    PathIdentity.Snapshot preflight = PathIdentity.inspect(source);
+    assertNotNull(preflight);
+    Path unnormalized = directory.resolve("nested/../from-snapshot.bin");
+
+    SourceFile planned = SourceFile.fromSnapshot(unnormalized, preflight);
+    assertEquals(source.toAbsolutePath().normalize(), planned.path());
+    assertEquals(3L, planned.size());
+    byte[] actual =
+        planned.consume(
+            input -> {
+              ByteBuffer bytes = ByteBuffer.allocate(3);
+              input.readExact(0, bytes);
+              return bytes.array();
+            },
+            processing(source, 19));
+    assertArrayEquals(new byte[] {7, 8, 9}, actual);
+
+    Files.write(source, new byte[] {7, 8, 9, 10});
+    ArchiveException changed =
         assertThrows(
             ArchiveException.class,
-            () -> planned.consume(input -> fail("Must not read"), processing(source, 15)));
-    assertProcessing(
-        nullKeyFailure, source, 15, FailureKind.CAPABILITY, "source.identity-unavailable");
+            () -> planned.consume(input -> fail("Must not read"), processing(source, 20)));
+    assertProcessing(changed, source, 20, FailureKind.SOURCE, "source.changed");
+  }
+
+  /** Rejects null arguments and non-regular or indirection snapshots in {@code fromSnapshot}. */
+  @Test
+  void fromSnapshotRejectsInvalidArgumentsAndNonRegularSnapshots() {
+    FileTime modified = FileTime.fromMillis(1_000);
+    Path target = directory.resolve("invalid-snapshot.bin");
+    PathIdentity.Snapshot regular =
+        new PathIdentity.Snapshot(
+            new PathIdentity.Entry("regular", false, true, false), 1L, modified);
+    PathIdentity.Snapshot dirSnapshot =
+        new PathIdentity.Snapshot(new PathIdentity.Entry("dir", true, false, false), 0L, modified);
+    PathIdentity.Snapshot linkSnapshot =
+        new PathIdentity.Snapshot(new PathIdentity.Entry("link", false, false, true), 0L, modified);
+    PathIdentity.Snapshot regularIndirection =
+        new PathIdentity.Snapshot(
+            new PathIdentity.Entry("reparse", false, true, true), 1L, modified);
+    PathIdentity.Snapshot otherSnapshot =
+        new PathIdentity.Snapshot(
+            new PathIdentity.Entry("other", false, false, false), 0L, modified);
+
+    assertThrows(NullPointerException.class, () -> SourceFile.fromSnapshot(null, regular));
+    assertThrows(NullPointerException.class, () -> SourceFile.fromSnapshot(target, null));
+    assertThrows(
+        IllegalArgumentException.class, () -> SourceFile.fromSnapshot(target, dirSnapshot));
+    assertThrows(
+        IllegalArgumentException.class, () -> SourceFile.fromSnapshot(target, linkSnapshot));
+    assertThrows(
+        IllegalArgumentException.class, () -> SourceFile.fromSnapshot(target, regularIndirection));
+    assertThrows(
+        IllegalArgumentException.class, () -> SourceFile.fromSnapshot(target, otherSnapshot));
   }
 
   /** Rejects a context whose path is absent or disagrees with the planned source path. */
@@ -479,6 +581,8 @@ final class SourceFileTest {
     assertEquals(OptionalLong.empty(), location.entryOrdinal());
     Diagnostic diagnostic = failure.diagnostics().getFirst();
     assertEquals(OperationPhase.PREFLIGHT, diagnostic.phase());
+    assertEquals(Optional.of(normalized), diagnostic.location().archive());
+    assertEquals(Optional.empty(), diagnostic.location().artifact());
     assertEquals(OptionalLong.empty(), diagnostic.location().entryOrdinal());
   }
 
@@ -486,67 +590,29 @@ final class SourceFileTest {
    * Supplies a known identity only to test internal validation, not to qualify Windows identity.
    */
   private static SourceFile knownPlan(Path source) throws IOException {
-    return SourceFile.plan(source, (path, context) -> attributes(path, "known-file"));
+    return SourceFile.plan(source, path -> snapshot(path, "known-file"));
   }
 
-  /** Adds deterministic identity to real no-follow attributes for the fault-injection seam. */
-  private static BasicFileAttributes attributes(Path path, Object identity) throws IOException {
-    return new IdentifiedAttributes(
-        Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS),
-        identity,
-        false);
+  /** Pairs a deterministic identity with real no-follow snapshot metadata for fault injection. */
+  private static PathIdentity.Snapshot snapshot(Path path, Object identity) throws IOException {
+    return snapshot(path, identity, false);
   }
 
-  /** Delegates real classification and metadata while simulating a provider-supplied file key. */
-  private record IdentifiedAttributes(
-      BasicFileAttributes delegate, Object fileKey, boolean indirection)
-      implements BasicFileAttributes {
-    /** Returns the real modification timestamp. */
-    @Override
-    public FileTime lastModifiedTime() {
-      return delegate.lastModifiedTime();
-    }
-
-    /** Returns the real access timestamp. */
-    @Override
-    public FileTime lastAccessTime() {
-      return delegate.lastAccessTime();
-    }
-
-    /** Returns the real creation timestamp. */
-    @Override
-    public FileTime creationTime() {
-      return delegate.creationTime();
-    }
-
-    /** Returns real regular-file classification. */
-    @Override
-    public boolean isRegularFile() {
-      return !indirection && delegate.isRegularFile();
-    }
-
-    /** Returns real directory classification. */
-    @Override
-    public boolean isDirectory() {
-      return delegate.isDirectory();
-    }
-
-    /** Returns real no-follow symbolic-link classification. */
-    @Override
-    public boolean isSymbolicLink() {
-      return indirection || delegate.isSymbolicLink();
-    }
-
-    /** Returns real provider-specific file classification. */
-    @Override
-    public boolean isOther() {
-      return delegate.isOther();
-    }
-
-    /** Returns the real file size. */
-    @Override
-    public long size() {
-      return delegate.size();
-    }
+  /**
+   * Pairs deterministic identity and indirection flags with real no-follow snapshot metadata for
+   * fault injection.
+   */
+  private static PathIdentity.Snapshot snapshot(Path path, Object identity, boolean indirection)
+      throws IOException {
+    PathIdentity.Snapshot real = PathIdentity.inspect(path);
+    if (real == null) return null;
+    return new PathIdentity.Snapshot(
+        new PathIdentity.Entry(
+            identity,
+            real.directory(),
+            !indirection && real.regular(),
+            indirection || real.indirection()),
+        real.size(),
+        real.lastModified());
   }
 }
