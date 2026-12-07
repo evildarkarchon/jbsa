@@ -55,7 +55,7 @@ public final class Main {
     int status;
     try {
       Invocation invocation = Invocation.parse(arguments);
-      status = execute(invocation, output, error);
+      status = execute(invocation, output, error, WindowsConsole.system());
     } catch (IllegalArgumentException invalid) {
       PrintStream diagnostics =
           arguments.length > 0
@@ -71,7 +71,8 @@ public final class Main {
   /**
    * Invokes only the public archive facade and maps its settled outcome to process observations.
    */
-  private static int execute(Invocation invocation, PrintStream output, PrintStream error) {
+  private static int execute(
+      Invocation invocation, PrintStream output, PrintStream error, Console console) {
     BethesdaArchives archives = BethesdaArchives.standard();
     OpenOptions options =
         new OpenOptions(invocation.profile(), ResourceLimits.standard(), Optional.empty());
@@ -101,94 +102,88 @@ public final class Main {
                     + " expected=existing-directory");
             return 1;
           }
-          OperationReport report;
-          MutationControl mutation = new MutationControl(error, invocation.noProgress());
-          report =
-              invocation.operation().equals("pack")
-                  ? archives.pack(
-                      new PackRequest(
-                          invocation.archive(),
-                          invocation.family(),
-                          packEncoding(invocation),
-                          invocation.profile(),
-                          packSources(invocation, archives, options),
-                          invocation.targetPolicy(),
-                          DiagnosticPolicy.standard(),
-                          ResourceLimits.standard(),
-                          invocation.workers(),
-                          invocation.packOptions(),
-                          (invocation.family() == ArchiveFamily.FO4_DDS_BA2
-                                  || invocation.family() == ArchiveFamily.STARFIELD_DDS_BA2)
-                              ? Optional.of(io.github.evildarkarchon.jbsa.DdsTarget.PC)
-                              : Optional.empty()),
-                      mutation.control())
-                  : archives.extract(
-                      new ExtractRequest(
-                          invocation.archive(),
-                          invocation.destination(),
-                          EntrySelection.ALL,
-                          invocation.targetPolicy(),
-                          DiagnosticPolicy.standard(),
-                          invocation.workers(),
-                          options),
-                      mutation.control());
-          if (invocation.operation().equals("unpack")) {
-            output.println("Destination: " + invocation.destination().toAbsolutePath().normalize());
-            // This CLI extracts ALL entries. On success each validated payload was published,
-            // while artifact reports also include created directories.
-            long publishedEntries =
-                report.assessment().stream()
-                    .mapToLong(
-                        assessment ->
-                            assessment.extent() instanceof ValidationExtent.Payloads payloads
-                                ? payloads.entryOrdinals().size()
-                                : 0)
-                    .sum();
-            output.println("Published entries: " + publishedEntries);
-          } else {
-            if (invocation.family() == ArchiveFamily.FO3_FNV_SKYRIM_LE_BSA
-                || invocation.family() == ArchiveFamily.SSE_BSA) {
-              output.println("Selector: " + invocation.familySelector());
-            }
-            for (OperationReport.ArchivePart part : report.archiveParts()) {
-              output.println(
-                  "Archive part: "
-                      + part.path().toAbsolutePath().normalize()
-                      + " bytes="
-                      + part.byteSize()
-                      + " entries="
-                      + part.entryCount());
+          try (MutationControl mutation =
+              new MutationControl(console, error, invocation.noProgress())) {
+            try {
+              OperationReport report =
+                  invocation.operation().equals("pack")
+                      ? archives.pack(
+                          new PackRequest(
+                              invocation.archive(),
+                              invocation.family(),
+                              packEncoding(invocation),
+                              invocation.profile(),
+                              packSources(invocation, archives, options),
+                              invocation.targetPolicy(),
+                              DiagnosticPolicy.standard(),
+                              ResourceLimits.standard(),
+                              invocation.workers(),
+                              invocation.packOptions(),
+                              (invocation.family() == ArchiveFamily.FO4_DDS_BA2
+                                      || invocation.family() == ArchiveFamily.STARFIELD_DDS_BA2)
+                                  ? Optional.of(io.github.evildarkarchon.jbsa.DdsTarget.PC)
+                                  : Optional.empty()),
+                          mutation.control())
+                      : archives.extract(
+                          new ExtractRequest(
+                              invocation.archive(),
+                              invocation.destination(),
+                              EntrySelection.ALL,
+                              invocation.targetPolicy(),
+                              DiagnosticPolicy.standard(),
+                              invocation.workers(),
+                              options),
+                          mutation.control());
+              if (invocation.operation().equals("unpack")) {
+                output.println(
+                    "Destination: " + invocation.destination().toAbsolutePath().normalize());
+                // This CLI extracts ALL entries. On success each validated payload was published,
+                // while artifact reports also include created directories.
+                long publishedEntries =
+                    report.assessment().stream()
+                        .mapToLong(
+                            assessment ->
+                                assessment.extent() instanceof ValidationExtent.Payloads payloads
+                                    ? payloads.entryOrdinals().size()
+                                    : 0)
+                        .sum();
+                output.println("Published entries: " + publishedEntries);
+              } else {
+                if (invocation.family() == ArchiveFamily.FO3_FNV_SKYRIM_LE_BSA
+                    || invocation.family() == ArchiveFamily.SSE_BSA) {
+                  output.println("Selector: " + invocation.familySelector());
+                }
+                for (OperationReport.ArchivePart part : report.archiveParts()) {
+                  output.println(
+                      "Archive part: "
+                          + part.path().toAbsolutePath().normalize()
+                          + " bytes="
+                          + part.byteSize()
+                          + " entries="
+                          + part.entryCount());
+                }
+              }
+              for (Artifact artifact : report.artifacts()) {
+                output.println(
+                    "Artifact: ordinal="
+                        + artifact.ordinal()
+                        + " state="
+                        + artifact.state()
+                        + " path="
+                        + artifact.path().toAbsolutePath().normalize());
+              }
+              renderDiagnostics(report.diagnostics(), diagnostics);
+            } catch (ArchiveException failure) {
+              renderArchiveFailure(failure, diagnostics);
+              return failure.kind() == FailureKind.CANCELLED ? 130 : 1;
             }
           }
-          for (Artifact artifact : report.artifacts()) {
-            output.println(
-                "Artifact: ordinal="
-                    + artifact.ordinal()
-                    + " state="
-                    + artifact.state()
-                    + " path="
-                    + artifact.path().toAbsolutePath().normalize());
-          }
-          renderDiagnostics(report.diagnostics(), diagnostics);
         }
         default -> throw new IllegalArgumentException("Unsupported operation");
       }
       return 0;
     } catch (ArchiveException failure) {
-      renderFailure(failure.primaryFailure(), "primary", diagnostics);
-      for (Failure secondary : failure.secondaryFailures()) {
-        renderFailure(secondary, "secondary", diagnostics);
-      }
-      renderDiagnostics(failure.diagnostics(), diagnostics);
-      for (Artifact artifact : failure.artifacts()) {
-        diagnostics.println(
-            "Artifact: ordinal="
-                + artifact.ordinal()
-                + " state="
-                + artifact.state()
-                + " path="
-                + artifact.path());
-      }
+      renderArchiveFailure(failure, diagnostics);
       // The pinned oracle exits zero for an existing malformed archive's information error;
       // a missing or unreadable source remains an operational failure in either profile.
       if (invocation.operation().equals("inspect")
@@ -196,7 +191,7 @@ public final class Main {
           && (failure.kind() == FailureKind.FORMAT || failure.kind() == FailureKind.UNSUPPORTED))
         return 0;
       return failure.kind() == FailureKind.CANCELLED ? 130 : 1;
-    } catch (WindowsConsole.ConsoleCapabilityException unavailable) {
+    } catch (Console.ConsoleCapabilityException unavailable) {
       diagnostics.println(
           "Error: [capability] operation="
               + invocation.operation()
@@ -490,6 +485,26 @@ public final class Main {
     }
   }
 
+  /**
+   * Renders a settled archive exception's primary/secondary failures, diagnostics, and artifacts.
+   */
+  private static void renderArchiveFailure(ArchiveException failure, PrintStream diagnostics) {
+    renderFailure(failure.primaryFailure(), "primary", diagnostics);
+    for (Failure secondary : failure.secondaryFailures()) {
+      renderFailure(secondary, "secondary", diagnostics);
+    }
+    renderDiagnostics(failure.diagnostics(), diagnostics);
+    for (Artifact artifact : failure.artifacts()) {
+      diagnostics.println(
+          "Artifact: ordinal="
+              + artifact.ordinal()
+              + " state="
+              + artifact.state()
+              + " path="
+              + artifact.path());
+    }
+  }
+
   /** Presents semantic failure fields without relying on provider exception messages. */
   private static void renderFailure(Failure failure, String role, PrintStream stream) {
     stream.println(
@@ -531,31 +546,45 @@ public final class Main {
     output.println("Mutations: --replace --no-progress; administration: --help --version");
   }
 
-  /** Keeps Ctrl+C cooperative through publication, rollback, and cleanup. */
-  private static final class MutationControl {
+  /** Keeps Ctrl+C cooperative through publication, rollback, cleanup, and record rendering. */
+  private static final class MutationControl implements AutoCloseable {
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private final OperationControl control;
+    private final AutoCloseable registration;
 
     /** Registers operation-scoped cancellation without interrupting library workers. */
-    MutationControl(PrintStream error, boolean noProgress) {
-      var progress = new ProgressOutput(error, !noProgress && WindowsConsole.stderrAttached());
-      WindowsConsole.registerCancellation(cancelled);
+    MutationControl(Console console, PrintStream error, boolean noProgress) {
+      var progress = new ProgressOutput(console, error, !noProgress && console.stderrAttached());
       control = new OperationControl(progress::render, cancelled::get);
+      registration = console.registerCancellation(cancelled);
     }
 
     OperationControl control() {
       return control;
     }
+
+    @Override
+    public void close() {
+      try {
+        registration.close();
+      } catch (VirtualMachineError | ThreadDeath fatal) {
+        throw fatal;
+      } catch (Throwable ignored) {
+        // Cancellation teardown must never overwrite an already-settled archive outcome.
+      }
+    }
   }
 
   /** Presents only semantic progress snapshots while stderr is an interactive console. */
   private static final class ProgressOutput {
+    private final Console console;
     private final PrintStream error;
     private final boolean enabled;
     private ProgressSnapshot last;
     private long lastRenderNanos;
 
-    private ProgressOutput(PrintStream error, boolean enabled) {
+    private ProgressOutput(Console console, PrintStream error, boolean enabled) {
+      this.console = console;
       this.error = error;
       this.enabled = enabled;
     }
@@ -563,7 +592,7 @@ public final class Main {
     /** Coalesces repaint frequency while retaining each displayed snapshot's phase and metric. */
     private synchronized void render(ProgressSnapshot snapshot) {
       if (!enabled) return;
-      long now = System.nanoTime();
+      long now = console.nanoTime();
       if (last != null
           && last.phase() == snapshot.phase()
           && last.metric() == snapshot.metric()
