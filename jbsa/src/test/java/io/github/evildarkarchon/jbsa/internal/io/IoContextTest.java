@@ -107,6 +107,37 @@ class IoContextTest {
         DESTINATION.relocated(DESTINATION.roleFailure("io.no-progress", null)).kind());
   }
 
+  /**
+   * Relocation moves an archive-level failure onto an entry-scoped context: each diagnostic takes
+   * the target context's operation, phase, path, ordinal, and entry display name.
+   */
+  @Test
+  void relocationUpdatesDiagnosticOperationAndPreservesEntryName() {
+    IoContext open = IoContext.source(SOURCE_PATH, Operation.OPEN);
+    ArchiveException capacity = open.failure(FailureKind.POLICY, "io.resource-capacity", null);
+    IoContext entry =
+        new IoContext(
+            IoContext.Role.SOURCE,
+            Optional.of(SOURCE_PATH),
+            Optional.of("Data\\Entry.bin"),
+            Operation.READ_CONTENT,
+            OperationPhase.PROCESSING,
+            OptionalLong.of(2));
+    ArchiveException moved = entry.relocated(capacity);
+    assertEquals(FailureKind.POLICY, moved.kind());
+    assertEquals(OperationPhase.PROCESSING, moved.primaryFailure().phase());
+    assertEquals(OptionalLong.of(2), moved.primaryFailure().ordinal());
+    DiagnosticLocation location = moved.primaryFailure().location().orElseThrow();
+    assertEquals(Optional.of(SOURCE_PATH), location.archive());
+    assertEquals(Optional.empty(), location.artifact());
+    assertEquals(OptionalLong.of(2), location.entryOrdinal());
+    assertEquals(Optional.of("Data\\Entry.bin"), location.entryName());
+    Diagnostic diagnostic = moved.diagnostics().getFirst();
+    assertEquals(Operation.READ_CONTENT, diagnostic.operation());
+    assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
+    assertEquals(location, diagnostic.location());
+  }
+
   /** A generated source has no path: it is located by its ordinal and entry name alone. */
   @Test
   void aGeneratedSourceIsLocatedByOrdinalAndEntryName() throws Exception {

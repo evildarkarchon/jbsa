@@ -182,15 +182,15 @@ final class RawLz4ExhaustionTest {
     };
   }
 
-  /** Expected lines of the General decoded-ceiling breach, at the entry without its name. */
+  /** Expected lines of the General decoded-ceiling breach, located at the named entry. */
   private static String[] readGeneralLimit(String provider) {
     return new String[] {
       "PROVIDER " + provider,
       "FAILURE POLICY",
       "PRIMARY POLICY PROCESSING ordinal=0 id=operation.resource-limit"
-          + " [archive=general.ba2 entry=0 name=- field=- span=- artifact=-]",
+          + " [archive=general.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-]",
       "DIAGNOSTIC operation.resource-limit ERROR READ_CONTENT PROCESSING"
-          + " [archive=general.ba2 entry=0 name=- field=- span=- artifact=-]"
+          + " [archive=general.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-]"
           + " {ceiling=999,field=maxDecodedBytes,observed=1000}"
     };
   }
@@ -201,9 +201,9 @@ final class RawLz4ExhaustionTest {
       "PROVIDER " + provider,
       "FAILURE POLICY",
       "PRIMARY POLICY PROCESSING ordinal=0 id=io.resource-capacity"
-          + " [archive=declared.ba2 entry=0 name=- field=- span=- artifact=-]",
+          + " [archive=declared.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-]",
       "DIAGNOSTIC io.resource-capacity ERROR READ_CONTENT PROCESSING"
-          + " [archive=declared.ba2 entry=0 name=- field=- span=- artifact=-] {}"
+          + " [archive=declared.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-] {}"
     };
   }
 
@@ -215,9 +215,9 @@ final class RawLz4ExhaustionTest {
       "PROVIDER " + provider,
       "FAILURE POLICY",
       "PRIMARY POLICY PROCESSING ordinal=0 id=operation.resource-limit"
-          + " [archive=dds.ba2 entry=0 name=- field=- span=- artifact=-]",
+          + " [archive=dds.ba2 entry=0 name=Textures\\Example.dds field=- span=- artifact=-]",
       "DIAGNOSTIC operation.resource-limit ERROR READ_CONTENT PROCESSING"
-          + " [archive=dds.ba2 entry=0 name=- field=- span=- artifact=-]"
+          + " [archive=dds.ba2 entry=0 name=Textures\\Example.dds field=- span=- artifact=-]"
           + " {ceiling=2175,field=maxDecodedBytes,observed=2176}"
     };
   }

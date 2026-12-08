@@ -4,11 +4,18 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
 import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +39,8 @@ final class OwnedArchiveTest {
           assertThrows(ArchiveException.class, () -> archive.entry(0).openContent());
       assertEquals(FailureKind.POLICY, failure.kind());
       assertEquals("maxDecodedBytes", failure.diagnostics().getFirst().values().get("field"));
+      assertEquals(Optional.of("a"), failure.primaryFailure().location().orElseThrow().entryName());
+      assertEquals(Optional.of("a"), failure.diagnostics().getFirst().location().entryName());
       assertSame(archive.inspection().assessment(), failure.assessment().orElseThrow());
     }
     ArchiveException failure =
@@ -129,9 +138,10 @@ final class OwnedArchiveTest {
   }
 
   /**
-   * A reader admits each Payload Codec once, when it first needs it, not once per call (#92, user
-   * story 9): the index session across repeated payload prefixes, and the archive across every raw
-   * chunk of a DX10 texture and every cursor opened on it.
+   * A reader admits each Payload Codec once across index loading and content reads, when it first
+   * needs it (#92, user story 9; #136): {@link OwnedArchive} inherits {@link IndexSession}'s
+   * admitted codecs on load completion, so subsequent raw chunks and cursors never re-admit a codec
+   * a payload prefix already admitted.
    */
   @Test
   void admitsEachCodecOncePerSessionAndArchive() throws Exception {
@@ -182,6 +192,7 @@ final class OwnedArchiveTest {
               return inspection;
             })) {
       assertEquals(1, sessionAdmissions[0]);
+      assertEquals(1, ((OwnedArchive) archive).codecAdmissions());
       byte[] expected = ("DDS " + "hello".repeat(chunkCount)).getBytes(StandardCharsets.US_ASCII);
       for (int cursor = 0; cursor < 2; cursor++)
         try (EntryContent content = archive.entry(0).openContent()) {
@@ -190,6 +201,231 @@ final class OwnedArchiveTest {
       assertEquals(1, ((OwnedArchive) archive).codecAdmissions());
     }
     Files.delete(path);
+  }
+
+  /**
+   * Both {@code openContent()} and {@code read()} failures on single-span and DDS entries carry the
+   * entry's display name, ordinal, operation, phase, role slot, and appropriate {@link
+   * ArchiveAssessment}, including {@link ArchiveInput#readExact} faults and {@link ResourceBudget}
+   * capacity exhaustion during both open and raw-LZ4 decoding.
+   */
+  @Test
+  void openAndReadFailuresCarryEntryNameAndAssessmentForSingleSpanAndDds() throws Exception {
+    byte[] rawHello = HexFormat.of().parseHex("5068656c6c6f");
+    byte[] ddsHeader = {68, 68, 83, 32};
+    Path sourcePath = directory.resolve("failures.bin").toAbsolutePath();
+    Files.write(sourcePath, rawHello);
+
+    // 1. openContent() maxDecodedBytes on both single-span and DDS entries.
+    ResourceLimits smallDecoded = new ResourceLimits(4, 1024, 4, 0, 0, 4, 0);
+    try (OpenArchive archive = openSpanAndDds(sourcePath, smallDecoded, rawHello, ddsHeader)) {
+      ArchiveAssessment structure = archive.inspection().assessment();
+      ArchiveException spanLimit =
+          assertThrows(ArchiveException.class, () -> archive.entry(0).openContent());
+      assertEntryFailure(
+          spanLimit,
+          FailureKind.POLICY,
+          "operation.resource-limit",
+          Operation.READ_CONTENT,
+          0,
+          "Data\\Span.bin",
+          sourcePath,
+          true);
+      assertSame(structure, spanLimit.assessment().orElseThrow());
+
+      ArchiveException ddsLimit =
+          assertThrows(ArchiveException.class, () -> archive.entry(1).openContent());
+      assertEntryFailure(
+          ddsLimit,
+          FailureKind.POLICY,
+          "operation.resource-limit",
+          Operation.READ_CONTENT,
+          1,
+          "Textures\\Example.dds",
+          sourcePath,
+          true);
+      assertSame(structure, ddsLimit.assessment().orElseThrow());
+    }
+
+    // 2. read() ArchiveInput.readExact faults: FORMAT io.unexpected-eof -> REJECTED Payloads;
+    //    IOException -> SOURCE (and DESTINATION on PACK readback) keeping structural assessment.
+    Path stagedPart = directory.resolve("staged.ba2").toAbsolutePath();
+    var shortEofChannel = new FaultingChannel(rawHello, true);
+    try (OpenArchive archive =
+        openWithChannel(
+            shortEofChannel, IoContext.source(sourcePath, Operation.OPEN), rawHello, ddsHeader)) {
+      try (EntryContent span = archive.entry(0).openContent()) {
+        ArchiveException failure =
+            assertThrows(ArchiveException.class, () -> span.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            failure,
+            FailureKind.FORMAT,
+            "io.unexpected-eof",
+            Operation.READ_CONTENT,
+            0,
+            "Data\\Span.bin",
+            sourcePath,
+            true);
+        ArchiveAssessment rejected = failure.assessment().orElseThrow();
+        assertEquals(ArchiveDisposition.REJECTED, rejected.disposition());
+        assertEquals(new ValidationExtent.Payloads(Set.of(0L)), rejected.extent());
+      }
+      try (EntryContent dds = archive.entry(1).openContent()) {
+        // Drain the 4-byte generated DDS header first so the next read hits the chunk channel read.
+        assertEquals(4, dds.read(ByteBuffer.allocate(4)));
+        ArchiveException failure =
+            assertThrows(ArchiveException.class, () -> dds.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            failure,
+            FailureKind.FORMAT,
+            "io.unexpected-eof",
+            Operation.READ_CONTENT,
+            1,
+            "Textures\\Example.dds",
+            sourcePath,
+            true);
+        ArchiveAssessment rejected = failure.assessment().orElseThrow();
+        assertEquals(ArchiveDisposition.REJECTED, rejected.disposition());
+        assertEquals(new ValidationExtent.Payloads(Set.of(1L)), rejected.extent());
+      }
+      try (EntryContent zlibSpan = archive.entry(2).openContent()) {
+        ArchiveException failure =
+            assertThrows(ArchiveException.class, () -> zlibSpan.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            failure,
+            FailureKind.FORMAT,
+            "io.unexpected-eof",
+            Operation.READ_CONTENT,
+            2,
+            "Data\\ZlibSpan.bin",
+            sourcePath,
+            true);
+        ArchiveAssessment rejected = failure.assessment().orElseThrow();
+        assertEquals(ArchiveDisposition.REJECTED, rejected.disposition());
+        assertEquals(new ValidationExtent.Payloads(Set.of(2L)), rejected.extent());
+      }
+      try (EntryContent storedDds = archive.entry(3).openContent()) {
+        assertEquals(4, storedDds.read(ByteBuffer.allocate(4)));
+        ArchiveException failure =
+            assertThrows(ArchiveException.class, () -> storedDds.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            failure,
+            FailureKind.FORMAT,
+            "io.unexpected-eof",
+            Operation.READ_CONTENT,
+            3,
+            "Textures\\Stored.dds",
+            sourcePath,
+            true);
+        ArchiveAssessment rejected = failure.assessment().orElseThrow();
+        assertEquals(ArchiveDisposition.REJECTED, rejected.disposition());
+        assertEquals(new ValidationExtent.Payloads(Set.of(3L)), rejected.extent());
+      }
+    }
+
+    var ioFaultChannel = new FaultingChannel(rawHello, false);
+    try (OpenArchive archive =
+        openWithChannel(
+            ioFaultChannel,
+            IoContext.destination(stagedPart, Operation.PACK),
+            rawHello,
+            ddsHeader)) {
+      ArchiveAssessment structure = archive.inspection().assessment();
+      try (EntryContent span = archive.entry(0).openContent()) {
+        ArchiveException failure =
+            assertThrows(ArchiveException.class, () -> span.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            failure,
+            FailureKind.DESTINATION,
+            "operation.destination-io",
+            Operation.PACK,
+            0,
+            "Data\\Span.bin",
+            stagedPart,
+            false);
+        assertSame(structure, failure.assessment().orElseThrow());
+      }
+      try (EntryContent dds = archive.entry(1).openContent()) {
+        assertEquals(4, dds.read(ByteBuffer.allocate(4)));
+        ArchiveException failure =
+            assertThrows(ArchiveException.class, () -> dds.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            failure,
+            FailureKind.DESTINATION,
+            "operation.destination-io",
+            Operation.PACK,
+            1,
+            "Textures\\Example.dds",
+            stagedPart,
+            false);
+        assertSame(structure, failure.assessment().orElseThrow());
+      }
+    }
+
+    // 3. ResourceBudget capacity exhaustion during openContent() and during decodeRawLz4 in read().
+    byte[] scratchData = new byte[65536];
+    System.arraycopy(rawHello, 0, scratchData, 0, rawHello.length);
+    Path tightPath = Files.write(directory.resolve("tight.bin"), scratchData).toAbsolutePath();
+    try (OpenArchive archive = openTightRawLz4Archive(tightPath, ddsHeader)) {
+      ArchiveAssessment structure = archive.inspection().assessment();
+      // Fill remaining heap with 512-byte stored cursors until openContent() itself exhausts.
+      List<EntryContent> held = new ArrayList<>();
+      ArchiveException openExhausted = null;
+      while (true) {
+        try {
+          held.add(archive.entry(0).openContent());
+        } catch (ArchiveException full) {
+          openExhausted = full;
+          break;
+        }
+      }
+      assertEntryFailure(
+          openExhausted,
+          FailureKind.POLICY,
+          "io.resource-capacity",
+          Operation.READ_CONTENT,
+          0,
+          "Data\\Stored.bin",
+          tightPath,
+          true);
+      assertSame(structure, openExhausted.assessment().orElseThrow());
+
+      // Release 2 stored cursors (1024 bytes): enough for openContent() (517 bytes), too little
+      // for decodeRawLz4 (>= 4096 bytes) on both the single-span and DDS raw-LZ4 entries.
+      held.removeLast().close();
+      held.removeLast().close();
+
+      try (EntryContent rawSpan = archive.entry(1).openContent()) {
+        ArchiveException readExhausted =
+            assertThrows(ArchiveException.class, () -> rawSpan.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            readExhausted,
+            FailureKind.POLICY,
+            "io.resource-capacity",
+            Operation.READ_CONTENT,
+            1,
+            "Data\\RawSpan.bin",
+            tightPath,
+            true);
+        assertSame(structure, readExhausted.assessment().orElseThrow());
+      }
+
+      try (EntryContent rawDds = archive.entry(2).openContent()) {
+        assertEquals(4, rawDds.read(ByteBuffer.allocate(4)));
+        ArchiveException readExhausted =
+            assertThrows(ArchiveException.class, () -> rawDds.read(ByteBuffer.allocate(8)));
+        assertEntryFailure(
+            readExhausted,
+            FailureKind.POLICY,
+            "io.resource-capacity",
+            Operation.READ_CONTENT,
+            2,
+            "Textures\\RawDds.dds",
+            tightPath,
+            true);
+        assertSame(structure, readExhausted.assessment().orElseThrow());
+      }
+    }
   }
 
   /**
@@ -430,5 +666,298 @@ final class OwnedArchiveTest {
               PayloadCodec.STORED);
           return inspection;
         });
+  }
+
+  /** Opens a two-entry archive (ordinal 0 single-span, ordinal 1 DDS) backed by {@code path}. */
+  private OpenArchive openSpanAndDds(
+      Path path, ResourceLimits limits, byte[] rawHello, byte[] ddsHeader) throws Exception {
+    return OwnedArchive.load(
+        path,
+        limits,
+        Operation.OPEN,
+        session -> loadSpanAndDds(session, rawHello.length, ddsHeader));
+  }
+
+  /** Opens a two-entry archive over a synthetic faulting channel at {@code location}. */
+  private OpenArchive openWithChannel(
+      FileChannel channel, IoContext location, byte[] rawHello, byte[] ddsHeader) throws Exception {
+    return OwnedArchive.load(
+        new ArchiveInput(channel, location),
+        ResourceLimits.standard(),
+        location,
+        session -> loadSpanAndDds(session, rawHello.length, ddsHeader));
+  }
+
+  /**
+   * Populates stored, raw-LZ4 DDS, streaming zlib, and stored-chunk DDS entries for
+   * failure-location tests.
+   */
+  private ArchiveInspection loadSpanAndDds(IndexSession session, int rawLength, byte[] ddsHeader)
+      throws IOException {
+    var detection =
+        BethesdaArchives.standard()
+            .detect(Files.write(directory.resolve("selector"), new byte[] {0, 1, 0, 0}));
+    session.declareEntries(4);
+    session.add(
+        new EntryMetadata(
+            ArchiveFamily.TES3_BSA,
+            ArchiveEncoding.tes3(),
+            0,
+            "Data\\Span.bin",
+            Optional.empty(),
+            Map.of(),
+            rawLength,
+            rawLength,
+            new EntryMetadata.Tes3(0, 0, 0, 0)),
+        0,
+        rawLength,
+        PayloadCodec.STORED);
+    session.addDds(
+        new EntryMetadata(
+            ArchiveFamily.TES3_BSA,
+            ArchiveEncoding.tes3(),
+            1,
+            "Textures\\Example.dds",
+            Optional.empty(),
+            Map.of(),
+            ddsHeader.length + 5L,
+            rawLength,
+            new EntryMetadata.Tes3(0, 0, 0, 0)),
+        ddsHeader,
+        List.of(new EntryMetadata.DdsChunk(0, rawLength, 5, 0, 0, 0)),
+        PayloadCodec.LZ4_RAW);
+    session.add(
+        new EntryMetadata(
+            ArchiveFamily.TES3_BSA,
+            ArchiveEncoding.tes3(),
+            2,
+            "Data\\ZlibSpan.bin",
+            Optional.empty(),
+            Map.of(),
+            5,
+            rawLength,
+            new EntryMetadata.Tes3(0, 0, 0, 0)),
+        0,
+        rawLength,
+        PayloadCodec.ZLIB);
+    session.addDds(
+        new EntryMetadata(
+            ArchiveFamily.TES3_BSA,
+            ArchiveEncoding.tes3(),
+            3,
+            "Textures\\Stored.dds",
+            Optional.empty(),
+            Map.of(),
+            ddsHeader.length + (long) rawLength,
+            rawLength,
+            new EntryMetadata.Tes3(0, 0, 0, 0)),
+        ddsHeader,
+        List.of(new EntryMetadata.DdsChunk(0, 0, rawLength, 0, 0, 0)),
+        PayloadCodec.ZLIB);
+    return new ArchiveInspection(
+        detection,
+        new ArchiveMetadata.Tes3(4, 0, 0),
+        new ArchiveAssessment(
+            ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of()));
+  }
+
+  /**
+   * Opens an archive whose metadata budget has been drained down to less than 8 KiB, with a stored
+   * entry (0), a raw-LZ4 single-span entry (1), and a raw-LZ4 DDS entry (2).
+   */
+  private OpenArchive openTightRawLz4Archive(Path path, byte[] ddsHeader) throws Exception {
+    var detection =
+        BethesdaArchives.standard()
+            .detect(Files.write(directory.resolve("selector"), new byte[] {0, 1, 0, 0}));
+    return OwnedArchive.load(
+        path,
+        ResourceLimits.standard(),
+        Operation.OPEN,
+        session -> {
+          session.declareEntries(3);
+          for (int window : new int[] {65536, 1024}) {
+            while (true) {
+              try {
+                session.readMetadata(0, window);
+              } catch (ArchiveException full) {
+                assertEquals(
+                    "io.resource-capacity",
+                    full.primaryFailure().diagnosticIdentifier().orElseThrow());
+                break;
+              }
+            }
+          }
+          session.add(
+              new EntryMetadata(
+                  ArchiveFamily.TES3_BSA,
+                  ArchiveEncoding.tes3(),
+                  0,
+                  "Data\\Stored.bin",
+                  Optional.empty(),
+                  Map.of(),
+                  5,
+                  5,
+                  new EntryMetadata.Tes3(0, 0, 0, 0)),
+              0,
+              5,
+              PayloadCodec.STORED);
+          session.add(
+              new EntryMetadata(
+                  ArchiveFamily.TES3_BSA,
+                  ArchiveEncoding.tes3(),
+                  1,
+                  "Data\\RawSpan.bin",
+                  Optional.empty(),
+                  Map.of(),
+                  5,
+                  6,
+                  new EntryMetadata.Tes3(0, 0, 0, 0)),
+              0,
+              6,
+              PayloadCodec.LZ4_RAW);
+          session.addDds(
+              new EntryMetadata(
+                  ArchiveFamily.TES3_BSA,
+                  ArchiveEncoding.tes3(),
+                  2,
+                  "Textures\\RawDds.dds",
+                  Optional.empty(),
+                  Map.of(),
+                  ddsHeader.length + 5L,
+                  6,
+                  new EntryMetadata.Tes3(0, 0, 0, 0)),
+              ddsHeader,
+              List.of(new EntryMetadata.DdsChunk(0, 6, 5, 0, 0, 0)),
+              PayloadCodec.LZ4_RAW);
+          return new ArchiveInspection(
+              detection,
+              new ArchiveMetadata.Tes3(3, 0, 0),
+              new ArchiveAssessment(
+                  ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of()));
+        });
+  }
+
+  /** Asserts every entry-scoped failure field and its matching diagnostic. */
+  private static void assertEntryFailure(
+      ArchiveException failure,
+      FailureKind kind,
+      String identifier,
+      Operation operation,
+      long ordinal,
+      String entryName,
+      Path path,
+      boolean source) {
+    assertEquals(kind, failure.kind());
+    assertEquals(Optional.of(identifier), failure.primaryFailure().diagnosticIdentifier());
+    assertEquals(OperationPhase.PROCESSING, failure.primaryFailure().phase());
+    assertEquals(OptionalLong.of(ordinal), failure.primaryFailure().ordinal());
+    DiagnosticLocation primaryLocation = failure.primaryFailure().location().orElseThrow();
+    assertEquals(source ? Optional.of(path) : Optional.empty(), primaryLocation.archive());
+    assertEquals(source ? Optional.empty() : Optional.of(path), primaryLocation.artifact());
+    assertEquals(OptionalLong.of(ordinal), primaryLocation.entryOrdinal());
+    assertEquals(Optional.of(entryName), primaryLocation.entryName());
+    Diagnostic diagnostic =
+        failure.diagnostics().stream()
+            .filter(d -> d.identifier().equals(identifier))
+            .findFirst()
+            .orElseThrow();
+    assertEquals(operation, diagnostic.operation());
+    assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
+    assertEquals(primaryLocation, diagnostic.location());
+  }
+
+  /** Minimal channel whose positional reads fail with short EOF or a raw {@link IOException}. */
+  private static final class FaultingChannel extends FileChannel {
+    private final byte[] bytes;
+    private final boolean eof;
+
+    private FaultingChannel(byte[] bytes, boolean eof) {
+      this.bytes = bytes;
+      this.eof = eof;
+    }
+
+    @Override
+    public int read(ByteBuffer dst, long position) throws IOException {
+      if (eof) return -1;
+      throw new IOException("disk read failure");
+    }
+
+    @Override
+    public long size() {
+      return bytes.length;
+    }
+
+    @Override
+    public int read(ByteBuffer dst) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long read(ByteBuffer[] dsts, int offset, int length) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int write(ByteBuffer src) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long write(ByteBuffer[] srcs, int offset, int length) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long position() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FileChannel position(long newPosition) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FileChannel truncate(long size) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void force(boolean metaData) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long transferTo(long position, long count, WritableByteChannel target) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long transferFrom(ReadableByteChannel src, long position, long count) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int write(ByteBuffer src, long position) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public MappedByteBuffer map(MapMode mode, long position, long size) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FileLock lock(long position, long size, boolean shared) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public FileLock tryLock(long position, long size, boolean shared) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    protected void implCloseChannel() {}
   }
 }

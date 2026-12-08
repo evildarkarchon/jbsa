@@ -27,7 +27,8 @@ import java.util.TreeMap;
  *
  * @param role whether the location is an Operation Source or an Operation Destination
  * @param path the source or destination path; empty for a generated source, which has none
- * @param entryName the entry's complete name, set only for a generated source, which has no path
+ * @param entryName the entry's display name for entry-scoped failures, such as a generated pack
+ *     source or an archive entry read; empty when not scoped to one entry
  * @param operation the operation the failure belongs to
  * @param phase the phase the failure occurs in
  * @param ordinal the logical input or artifact ordinal, if the failure has one
@@ -273,8 +274,9 @@ public record IoContext(
   }
 
   /**
-   * Moves a failure raised elsewhere, such as by a shared resource budget at its own phase, to this
-   * location's phase, ordinal and location, keeping its kind, identifier, values and cause.
+   * Moves a failure raised elsewhere, such as by a shared resource budget at its own operation and
+   * phase, to this location's operation, phase, ordinal, and location (including {@code entryName}
+   * when present), keeping its kind, identifier, values, and cause.
    *
    * @throws IllegalArgumentException if the failure is the other side's SOURCE or DESTINATION,
    *     which this location could not report without naming one side while locating the other
@@ -300,7 +302,7 @@ public record IoContext(
                     new Diagnostic(
                         diagnostic.identifier(),
                         diagnostic.severity(),
-                        diagnostic.operation(),
+                        operation,
                         phase,
                         location,
                         diagnostic.values(),
