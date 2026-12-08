@@ -10,6 +10,8 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
@@ -39,13 +41,25 @@ final class PartStaging {
   }
 
   /**
-   * Wraps one part's staging with the adapter's readback declaration, which publication runs once
-   * the staged handle has closed and before any member of the set is published.
+   * Wraps one part's staging with the adapter's readback policy, which publication runs once the
+   * staged handle has closed and before any member of the set is published.
    *
-   * @param readback the part's declaration, or null when the family does not read its output back
+   * @param readback the family's readback policy, or empty when the family does not read its output
+   *     back
+   * @param part the part's planned entries, in output order
+   * @param layout the part's admitted layout
    */
   static PublicationTransaction.Writer writer(
-      PublicationTransaction.Writer body, Admitted.Readback readback, Run run) {
+      PublicationTransaction.Writer body,
+      Optional<Admitted.Readback> readback,
+      List<? extends Planned<?>> part,
+      Layout layout,
+      Run run) {
+    Objects.requireNonNull(body, "body");
+    Objects.requireNonNull(readback, "readback");
+    Objects.requireNonNull(part, "part");
+    Objects.requireNonNull(layout, "layout");
+    Objects.requireNonNull(run, "run");
     return new PublicationTransaction.Writer() {
       @Override
       public void write(PublicationTransaction.StagedFile output) throws IOException {
@@ -54,7 +68,7 @@ final class PartStaging {
 
       @Override
       public void validate(Path staged) throws IOException {
-        if (readback != null) readBack(staged, readback, run);
+        if (readback.isPresent()) readBack(staged, readback.orElseThrow(), part, layout, run);
       }
     };
   }
@@ -62,26 +76,33 @@ final class PartStaging {
   /**
    * Reopens one staged part, requires a CONFORMING assessment, and decodes every entry through one
    * bounded window. The reader owns its own budget, so its peak is also admitted against the
-   * still-live pack budget: readback must not silently exceed the operation's capacity. The part is
-   * the operation's own staged output, so it opens as a destination and a read fault is DESTINATION
-   * (ADR-0006).
+   * still-live pack budget through {@link OwnedArchive#reserveForRead}, plus this decode window and
+   * the part's codec cost ({@link Codecs#readbackCost}): readback must not silently exceed the
+   * operation's capacity. The part is the operation's own staged output, so it opens as a
+   * destination and a read fault is DESTINATION (ADR-0006).
    *
    * @throws ArchiveException INTERNAL {@link Admitted.Readback#nonconformingId()} for a part that
-   *     reopens as nonconforming, or the reader's own structured failure
+   *     reopens as nonconforming, {@code POLICY io.resource-capacity} if the combined peak exceeds
+   *     the pack budget, or the reader's own structured failure
    */
-  private static void readBack(Path staged, Admitted.Readback readback, Run run)
+  private static void readBack(
+      Path staged,
+      Admitted.Readback readback,
+      List<? extends Planned<?>> part,
+      Layout layout,
+      Run run)
       throws IOException {
     PackRequest request = run.request();
-    // The adapter declares which codecs its reader decodes; their cost comes from the codecs this
-    // request admitted, so readback charges the same rule, under the same provider, as the read.
-    AdmittedCodec.Cost codec = run.codecs().readbackCost(readback);
+    AdmittedCodec.Cost codec = run.codecs().readbackCost(part);
+    long extraHeap;
+    try {
+      extraHeap = Math.addExact(PayloadWindows.WINDOW_BYTES, codec.heapBytes());
+    } catch (ArithmeticException overflow) {
+      throw run.context().failure(FailureKind.POLICY, "io.resource-capacity", null);
+    }
     try (var credits =
-            run.budget()
-                .reserve(
-                    readback.heapBytes() + codec.heapBytes(),
-                    readback.nativeBytes() + codec.nativeBytes(),
-                    readback.handles(),
-                    0);
+            OwnedArchive.reserveForRead(
+                run.budget(), part.size(), layout.metadataBytes(), extraHeap, codec.nativeBytes());
         var archive =
             ArchiveReaders.open(
                 IoContext.destination(staged, Operation.PACK),

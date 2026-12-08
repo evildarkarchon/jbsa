@@ -144,6 +144,13 @@ class BsaAdapterTest {
   void declaresPerPartRecordEmission() throws Exception {
     var admitted = admitted(0x68, options(PackOptions.Compression.STORED, Map.of()));
     assertEquals(new Admitted.Emission.PerPartRecords<>(), admitted.emission());
+    assertEquals(Optional.empty(), admitted.readback());
+    assertEquals(
+        Optional.empty(),
+        admitted(0x67, options(PackOptions.Compression.STORED, Map.of())).readback());
+    assertEquals(
+        Optional.empty(),
+        admitted(0x69, options(PackOptions.Compression.STORED, Map.of())).readback());
     assertEquals(200, admitted.splitCost().fixed());
     var key = admitted.plan(List.of(entry("abc\\de.txt", 1)), CONTEXT).getFirst().key();
     assertEquals(3 + 1 + 6, admitted.splitCost().nameCost().applyAsLong(key));

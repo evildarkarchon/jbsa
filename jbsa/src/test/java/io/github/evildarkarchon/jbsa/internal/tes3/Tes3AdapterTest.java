@@ -71,6 +71,7 @@ class Tes3AdapterTest {
   void declaresStreamedEmission() throws Exception {
     var admitted = admitted(PackOptions.standard());
     assertEquals(new Admitted.Emission.Streamed<>(), admitted.emission());
+    assertEquals(Optional.empty(), admitted.readback());
     assertEquals(200, admitted.splitCost().fixed());
     var key = admitted.plan(List.of(entry("abc", 1)), CONTEXT).getFirst().key();
     assertEquals(3, admitted.splitCost().nameCost().applyAsLong(key));

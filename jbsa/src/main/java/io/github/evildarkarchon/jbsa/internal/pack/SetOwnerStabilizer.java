@@ -51,12 +51,12 @@ record SetOwnerStabilizer<K>(Admitted<K> admitted, Optional<Admitted.Chunker<K>>
         sized, (part, layout, output) -> emitOwners(part, layout, output, stable, owners));
   }
 
-  /** One replay window and one readback window, plus bounded record and header buffers. */
+  /** One replay window plus bounded record and header buffers. */
   @Override
   public long replayHeap(boolean sharing) {
     // Owners were already shared across the whole set during stabilization, so replay never
     // compares candidates and the sharing flag cannot change this peak.
-    return 2L * PayloadWindows.WINDOW_BYTES + 1024;
+    return PayloadWindows.WINDOW_BYTES + 1024L;
   }
 
   /**
