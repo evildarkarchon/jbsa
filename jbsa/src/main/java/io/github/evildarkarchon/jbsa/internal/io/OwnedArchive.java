@@ -21,6 +21,12 @@ import java.util.Set;
 
 /** Parent-owned input and eager payload index; no storage seam is exported through JPMS. */
 public final class OwnedArchive implements OpenArchive {
+  /** Backing file handles owned by one live archive instance. */
+  private static final long OPEN_HANDLES = 1;
+
+  /** Base heap allowance reserved for each open sequential content cursor. */
+  private static final long OPEN_CURSOR_HEAP_BYTES = 512;
+
   private final Object lifetime = new Object();
   private final ArchiveInput input;
   private final ResourceLimits limits;
@@ -65,6 +71,40 @@ public final class OwnedArchive implements OpenArchive {
     ArchiveInspection load(IndexSession session) throws IOException;
   }
 
+  /**
+   * Atomically reserves peak non-codec reader credits for opening and reading an archive with the
+   * given entry count and encoded metadata extent, plus any caller-owned decode buffers and codec
+   * working set.
+   *
+   * <p>Charges {@code ResourceBudget}'s per-entry index width, its encoded-metadata multiplier, one
+   * open cursor, {@code extraHeap}, {@code extraNative}, and one backing handle in a single atomic
+   * lease. Unlike {@link ResourceBudget#entryIndex} and {@link ResourceBudget#metadata}, this does
+   * not bill semantic limits and returns all credits when the lease closes.
+   *
+   * @throws NullPointerException if {@code budget} is null
+   * @throws IllegalArgumentException if any quantity is negative
+   * @throws IllegalStateException if {@code budget} is closed
+   * @throws ArchiveException {@code POLICY io.resource-capacity} if any dimension is exhausted or
+   *     the heap estimate overflows signed {@code long}
+   */
+  public static ResourceBudget.Lease reserveForRead(
+      ResourceBudget budget, long entries, long metadataBytes, long extraHeap, long extraNative)
+      throws ArchiveException {
+    Objects.requireNonNull(budget, "budget");
+    ResourceBudget.nonnegative(entries);
+    ResourceBudget.nonnegative(metadataBytes);
+    ResourceBudget.nonnegative(extraHeap);
+    ResourceBudget.nonnegative(extraNative);
+    long indexHeap = budget.estimatedHeap(entries, ResourceBudget.ENTRY_INDEX_HEAP_BYTES);
+    long metadataHeap =
+        budget.estimatedHeap(metadataBytes, ResourceBudget.METADATA_HEAP_MULTIPLIER);
+    long totalHeap =
+        budget.addHeap(
+            budget.addHeap(budget.addHeap(indexHeap, metadataHeap), OPEN_CURSOR_HEAP_BYTES),
+            extraHeap);
+    return budget.reserve(totalHeap, extraNative, OPEN_HANDLES, 0);
+  }
+
   /** Opens exactly one input and closes it if eager index construction fails. */
   public static OwnedArchive load(
       Path path, ResourceLimits limits, Operation operation, IndexLoader loader)
@@ -102,7 +142,7 @@ public final class OwnedArchive implements OpenArchive {
       throws IOException {
     ResourceBudget budget = new ResourceBudget(limits, context);
     try {
-      budget.reserve(0, 0, 1, 0);
+      budget.reserve(0, 0, OPEN_HANDLES, 0);
       IndexSession session = new IndexSession(input, budget, context, limits, policy);
       ArchiveInspection inspection = session.complete(Objects.requireNonNull(loader.load(session)));
       return new OwnedArchive(
@@ -246,7 +286,10 @@ public final class OwnedArchive implements OpenArchive {
             try {
               credit =
                   budget.reserve(
-                      512 + decodedCopyHeap(stored) + cost.heapBytes(), cost.nativeBytes(), 0, 0);
+                      OPEN_CURSOR_HEAP_BYTES + decodedCopyHeap(stored) + cost.heapBytes(),
+                      cost.nativeBytes(),
+                      0,
+                      0);
             } catch (ArchiveException capacity) {
               // Query children own READ_CONTENT evidence; mutation children retain their operation.
               FailureRetention retention = new FailureRetention(limits, contentOperation());
