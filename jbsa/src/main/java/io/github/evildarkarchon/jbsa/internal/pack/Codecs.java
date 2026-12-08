@@ -113,55 +113,65 @@ final class Codecs {
    *     than its frame, which is a JBSA bug
    */
   AdmittedCodec.Cost readbackCost(List<? extends Planned<?>> part) {
-    int count = PayloadCodec.values().length;
-    boolean[] seen = new boolean[count];
-    long[] maxStored = new long[count];
-    long[] maxDecoded = new long[count];
+    var usage = new EnumMap<PayloadCodec, BlockBounds>(PayloadCodec.class);
     for (Planned<?> entry : part) {
       if (!entry.segments().isEmpty()) {
         for (Admitted.Segment segment : entry.segments()) {
-          PayloadCodec codec = segment.codec();
-          int ordinal = codec.ordinal();
-          seen[ordinal] = true;
-          if (codec.decodesWholeBlocks()) {
-            maxStored[ordinal] = Math.max(maxStored[ordinal], segment.storedSize());
-            maxDecoded[ordinal] = Math.max(maxDecoded[ordinal], segment.rawSize());
-          }
+          recordPayload(usage, segment.codec(), segment.storedSize(), segment.rawSize());
         }
       } else {
         PayloadCodec codec = entry.codec();
-        int ordinal = codec.ordinal();
-        seen[ordinal] = true;
-        if (codec.decodesWholeBlocks()) {
-          if (entry.storedSize() == Planned.UNKNOWN_SIZE)
-            throw new IllegalStateException(
-                codec + " entry " + entry.source().displayName() + " has unknown stored size");
-          long storedPayload = entry.storedSize() - entry.frame().length;
-          if (storedPayload < 0)
-            throw new IllegalStateException(
-                codec
-                    + " entry "
-                    + entry.source().displayName()
-                    + " stored size is smaller than its frame");
-          maxStored[ordinal] = Math.max(maxStored[ordinal], storedPayload);
-          maxDecoded[ordinal] = Math.max(maxDecoded[ordinal], entry.source().size());
-        }
+        long storedPayload = codec.decodesWholeBlocks() ? unsegmentedStoredPayload(entry) : 0;
+        recordPayload(usage, codec, storedPayload, entry.source().size());
       }
     }
     long heap = 0, nativeBytes = 0;
-    for (PayloadCodec codec : PayloadCodec.values()) {
-      int ordinal = codec.ordinal();
-      if (!seen[ordinal]) continue;
+    for (var used : usage.entrySet()) {
+      PayloadCodec codec = used.getKey();
+      BlockBounds bounds = used.getValue();
       AdmittedCodec found = admitted.get(codec);
       if (found == null)
         throw new IllegalStateException(codec + " is read back without being admitted");
-      AdmittedCodec.Cost decode = found.decodeCost(maxStored[ordinal], maxDecoded[ordinal]);
+      AdmittedCodec.Cost decode = found.decodeCost(bounds.maxStored, bounds.maxDecoded);
       heap =
           Math.max(
-              heap, Math.addExact(decode.heapBytes(), codec.decodedCopyBytes(maxDecoded[ordinal])));
+              heap, Math.addExact(decode.heapBytes(), codec.decodedCopyBytes(bounds.maxDecoded)));
       nativeBytes = Math.max(nativeBytes, decode.nativeBytes());
     }
     return new AdmittedCodec.Cost(heap, nativeBytes);
+  }
+
+  /** Records one payload span's codec presence and, for whole-block codecs, its block sizes. */
+  private static void recordPayload(
+      Map<PayloadCodec, BlockBounds> usage, PayloadCodec codec, long storedSize, long decodedSize) {
+    BlockBounds bounds = usage.computeIfAbsent(codec, ignored -> new BlockBounds());
+    if (codec.decodesWholeBlocks()) bounds.record(storedSize, decodedSize);
+  }
+
+  /** Extracts an unsegmented whole-block entry's payload extent after its optional frame prefix. */
+  private static long unsegmentedStoredPayload(Planned<?> entry) {
+    if (entry.storedSize() == Planned.UNKNOWN_SIZE)
+      throw new IllegalStateException(
+          entry.codec() + " entry " + entry.source().displayName() + " has unknown stored size");
+    long storedPayload = entry.storedSize() - entry.frame().length;
+    if (storedPayload < 0)
+      throw new IllegalStateException(
+          entry.codec()
+              + " entry "
+              + entry.source().displayName()
+              + " stored size is smaller than its frame");
+    return storedPayload;
+  }
+
+  /** Largest stored and decoded block sizes seen for one codec across a part's payloads. */
+  private static final class BlockBounds {
+    private long maxStored;
+    private long maxDecoded;
+
+    private void record(long stored, long decoded) {
+      maxStored = Math.max(maxStored, stored);
+      maxDecoded = Math.max(maxDecoded, decoded);
+    }
   }
 
   /**

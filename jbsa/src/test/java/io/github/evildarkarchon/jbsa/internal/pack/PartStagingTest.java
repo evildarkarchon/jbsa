@@ -1,10 +1,12 @@
 package io.github.evildarkarchon.jbsa.internal.pack;
 
+import static io.github.evildarkarchon.jbsa.internal.pack.CodecsTest.rawCost;
+import static io.github.evildarkarchon.jbsa.internal.pack.CodecsTest.segment;
+import static io.github.evildarkarchon.jbsa.internal.pack.CodecsTest.segmented;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.codec.AdmittedCodec;
-import io.github.evildarkarchon.jbsa.internal.codec.Lz4Runtime;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
 import io.github.evildarkarchon.jbsa.internal.io.OperationSession;
@@ -13,7 +15,6 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
@@ -77,12 +78,7 @@ final class PartStagingTest {
                 1_000,
                 PayloadCodec.LZ4_RAW,
                 segment(1_000, 200, PayloadCodec.LZ4_RAW, 1)));
-    long working = 1_200L + 1_000L + 16;
-    AdmittedCodec.Cost rawCodec =
-        switch (Lz4Runtime.selected()) {
-          case NATIVE -> new AdmittedCodec.Cost(4_096 + 1_000, working);
-          case PORTABLE -> new AdmittedCodec.Cost(4_096 + working + 1_000, 0);
-        };
+    AdmittedCodec.Cost rawCodec = rawCost(1_200, 1_000);
     long rawHeap = 512L * 2 + 8L * 120 + 512 + 65_536 + rawCodec.heapBytes();
     assertExactReservation(
         missing, rawPart, layout, Set.of(PayloadCodec.LZ4_RAW), rawHeap, rawCodec.nativeBytes());
@@ -100,19 +96,7 @@ final class PartStagingTest {
             segmented(
                 "Data/A.bin", 10, PayloadCodec.STORED, segment(10, 10, PayloadCodec.STORED, 0)));
     var overflowLayout = new Admitted.Layout(96, Long.MAX_VALUE / 8 + 1);
-    try (var budget = budget(missing, Long.MAX_VALUE, 0, 1)) {
-      var writer =
-          PartStaging.writer(
-              ignored -> {},
-              Optional.of(READBACK),
-              part,
-              overflowLayout,
-              run(missing, budget, Set.of()));
-      var failure = assertThrows(ArchiveException.class, () -> writer.validate(missing));
-      assertEquals(FailureKind.POLICY, failure.kind());
-      assertEquals(
-          Optional.of("io.resource-capacity"), failure.primaryFailure().diagnosticIdentifier());
-    }
+    assertCapacityShortfall(missing, part, overflowLayout, Set.of(), Long.MAX_VALUE, 0, 1);
   }
 
   /** An empty readback policy skips reservation and never opens the staged file. */
@@ -153,60 +137,17 @@ final class PartStagingTest {
       long expectedNative)
       throws Exception {
     // Heap one byte short: fails with POLICY io.resource-capacity before open, budget untouched.
-    try (var budget = budget(missing, expectedHeap - 1, expectedNative, 1)) {
-      var writer =
-          PartStaging.writer(
-              ignored -> {},
-              Optional.of(READBACK),
-              part,
-              layout,
-              run(missing, budget, requiredCodecs));
-      var failure = assertThrows(ArchiveException.class, () -> writer.validate(missing));
-      assertEquals(FailureKind.POLICY, failure.kind());
-      assertEquals(
-          Optional.of("io.resource-capacity"), failure.primaryFailure().diagnosticIdentifier());
-      try (var untouched = budget.reserve(expectedHeap - 1, expectedNative, 1, 0)) {
-        assertNotNull(untouched);
-      }
-    }
+    assertCapacityShortfall(
+        missing, part, layout, requiredCodecs, expectedHeap - 1, expectedNative, 1);
 
     // Native one byte short (when native > 0): fails with POLICY io.resource-capacity before open.
     if (expectedNative > 0) {
-      try (var budget = budget(missing, expectedHeap, expectedNative - 1, 1)) {
-        var writer =
-            PartStaging.writer(
-                ignored -> {},
-                Optional.of(READBACK),
-                part,
-                layout,
-                run(missing, budget, requiredCodecs));
-        var failure = assertThrows(ArchiveException.class, () -> writer.validate(missing));
-        assertEquals(FailureKind.POLICY, failure.kind());
-        assertEquals(
-            Optional.of("io.resource-capacity"), failure.primaryFailure().diagnosticIdentifier());
-        try (var untouched = budget.reserve(expectedHeap, expectedNative - 1, 1, 0)) {
-          assertNotNull(untouched);
-        }
-      }
+      assertCapacityShortfall(
+          missing, part, layout, requiredCodecs, expectedHeap, expectedNative - 1, 1);
     }
 
     // Zero handles: fails with POLICY io.resource-capacity before open.
-    try (var budget = budget(missing, expectedHeap, expectedNative, 0)) {
-      var writer =
-          PartStaging.writer(
-              ignored -> {},
-              Optional.of(READBACK),
-              part,
-              layout,
-              run(missing, budget, requiredCodecs));
-      var failure = assertThrows(ArchiveException.class, () -> writer.validate(missing));
-      assertEquals(FailureKind.POLICY, failure.kind());
-      assertEquals(
-          Optional.of("io.resource-capacity"), failure.primaryFailure().diagnosticIdentifier());
-      try (var untouched = budget.reserve(expectedHeap, expectedNative, 0, 0)) {
-        assertNotNull(untouched);
-      }
-    }
+    assertCapacityShortfall(missing, part, layout, requiredCodecs, expectedHeap, expectedNative, 0);
 
     // Exact ceilings: reservation succeeds, open fails with DESTINATION at staged path (ADR-0006),
     // and lease unwinds so the full ceiling can be reserved again.
@@ -225,6 +166,33 @@ final class PartStagingTest {
       assertEquals(Optional.empty(), location.archive());
       try (var released = budget.reserve(expectedHeap, expectedNative, 1, 0)) {
         assertNotNull(released);
+      }
+    }
+  }
+
+  private static void assertCapacityShortfall(
+      Path missing,
+      List<Admitted.Planned<String>> part,
+      Admitted.Layout layout,
+      Set<PayloadCodec> requiredCodecs,
+      long heapCeiling,
+      long nativeCeiling,
+      long handleCeiling)
+      throws Exception {
+    try (var budget = budget(missing, heapCeiling, nativeCeiling, handleCeiling)) {
+      var writer =
+          PartStaging.writer(
+              ignored -> {},
+              Optional.of(READBACK),
+              part,
+              layout,
+              run(missing, budget, requiredCodecs));
+      var failure = assertThrows(ArchiveException.class, () -> writer.validate(missing));
+      assertEquals(FailureKind.POLICY, failure.kind());
+      assertEquals(
+          Optional.of("io.resource-capacity"), failure.primaryFailure().diagnosticIdentifier());
+      try (var untouched = budget.reserve(heapCeiling, nativeCeiling, handleCeiling, 0)) {
+        assertNotNull(untouched);
       }
     }
   }
@@ -311,23 +279,5 @@ final class PartStagingTest {
         return List.of();
       }
     };
-  }
-
-  private static Admitted.Planned<String> segmented(
-      String name, long sourceSize, PayloadCodec entryCodec, Admitted.Segment... segments) {
-    return new Admitted.Planned<>(entry(name, sourceSize), name, entryCodec, new byte[0])
-        .segmented(name, List.of(segments));
-  }
-
-  private static Admitted.Segment segment(long raw, long stored, PayloadCodec codec, int owner) {
-    return new Admitted.Segment(raw, stored, codec, owner);
-  }
-
-  private static PackSources.Entry entry(String name, long size) {
-    return new PackSources.Entry(
-        name,
-        new NormalizedNameIdentity(name.replace('/', '\\').toLowerCase(Locale.ROOT)),
-        size,
-        IoContext.generated(name, Operation.PACK));
   }
 }

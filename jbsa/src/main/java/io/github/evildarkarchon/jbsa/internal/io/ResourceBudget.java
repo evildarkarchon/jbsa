@@ -166,6 +166,32 @@ public final class ResourceBudget implements AutoCloseable {
   }
 
   /**
+   * Atomically reserves estimated reader heap (indexed entries, parsed metadata, fixed reader
+   * overhead, and caller-owned extras) alongside native and handle credits under a single lock.
+   * Unlike {@link #entryIndex} and {@link #metadata}, this does not bill semantic limits.
+   */
+  synchronized Lease reserveReader(
+      long entries,
+      long metadataBytes,
+      long fixedHeap,
+      long extraHeap,
+      long extraNative,
+      long handles)
+      throws ArchiveException {
+    nonnegative(entries);
+    nonnegative(metadataBytes);
+    nonnegative(fixedHeap);
+    nonnegative(extraHeap);
+    nonnegative(extraNative);
+    nonnegative(handles);
+    ensureOpen();
+    long indexHeap = estimatedHeap(entries, ENTRY_INDEX_HEAP_BYTES);
+    long metadataHeap = estimatedHeap(metadataBytes, METADATA_HEAP_MULTIPLIER);
+    long totalHeap = addHeap(addHeap(addHeap(indexHeap, metadataHeap), fixedHeap), extraHeap);
+    return reserve(totalHeap, extraNative, handles, 0);
+  }
+
+  /**
    * Rejects an unrepresentable internal estimate as capacity exhaustion rather than format damage.
    */
   synchronized long estimatedHeap(long count, long width) throws ArchiveException {
@@ -177,9 +203,14 @@ public final class ResourceBudget implements AutoCloseable {
     }
   }
 
-  /** Sums internal heap estimates, rejecting signed-long overflow as capacity exhaustion. */
-  synchronized long addHeap(long left, long right) throws ArchiveException {
+  /**
+   * Sums nonnegative internal heap estimates, rejecting signed-long overflow as capacity
+   * exhaustion.
+   */
+  public synchronized long addHeap(long left, long right) throws ArchiveException {
     ensureOpen();
+    nonnegative(left);
+    nonnegative(right);
     try {
       return Math.addExact(left, right);
     } catch (ArithmeticException cause) {
@@ -210,7 +241,7 @@ public final class ResourceBudget implements AutoCloseable {
   }
 
   /** Rejects programmer errors before arithmetic or resource state changes. */
-  static void nonnegative(long quantity) {
+  private static void nonnegative(long quantity) {
     if (quantity < 0) throw new IllegalArgumentException("Resource quantity must be nonnegative");
   }
 

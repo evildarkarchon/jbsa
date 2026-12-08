@@ -91,18 +91,8 @@ public final class OwnedArchive implements OpenArchive {
       ResourceBudget budget, long entries, long metadataBytes, long extraHeap, long extraNative)
       throws ArchiveException {
     Objects.requireNonNull(budget, "budget");
-    ResourceBudget.nonnegative(entries);
-    ResourceBudget.nonnegative(metadataBytes);
-    ResourceBudget.nonnegative(extraHeap);
-    ResourceBudget.nonnegative(extraNative);
-    long indexHeap = budget.estimatedHeap(entries, ResourceBudget.ENTRY_INDEX_HEAP_BYTES);
-    long metadataHeap =
-        budget.estimatedHeap(metadataBytes, ResourceBudget.METADATA_HEAP_MULTIPLIER);
-    long totalHeap =
-        budget.addHeap(
-            budget.addHeap(budget.addHeap(indexHeap, metadataHeap), OPEN_CURSOR_HEAP_BYTES),
-            extraHeap);
-    return budget.reserve(totalHeap, extraNative, OPEN_HANDLES, 0);
+    return budget.reserveReader(
+        entries, metadataBytes, OPEN_CURSOR_HEAP_BYTES, extraHeap, extraNative, OPEN_HANDLES);
   }
 
   /** Opens exactly one input and closes it if eager index construction fails. */
