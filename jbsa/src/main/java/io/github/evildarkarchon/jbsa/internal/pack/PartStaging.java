@@ -94,12 +94,7 @@ final class PartStaging {
       throws IOException {
     PackRequest request = run.request();
     AdmittedCodec.Cost codec = run.codecs().readbackCost(part);
-    long extraHeap;
-    try {
-      extraHeap = Math.addExact(PayloadWindows.WINDOW_BYTES, codec.heapBytes());
-    } catch (ArithmeticException overflow) {
-      throw run.context().failure(FailureKind.POLICY, "io.resource-capacity", null);
-    }
+    long extraHeap = run.budget().addHeap(PayloadWindows.WINDOW_BYTES, codec.heapBytes());
     try (var credits =
             OwnedArchive.reserveForRead(
                 run.budget(), part.size(), layout.metadataBytes(), extraHeap, codec.nativeBytes());

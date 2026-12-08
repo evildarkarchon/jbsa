@@ -179,7 +179,7 @@ final class CodecsTest {
   }
 
   /** Expected raw LZ4 readback cost (decode working set + decoded copy) for the active provider. */
-  private static AdmittedCodec.Cost rawCost(long maxStored, long maxDecoded) {
+  static AdmittedCodec.Cost rawCost(long maxStored, long maxDecoded) {
     long working = maxStored + maxDecoded + 16;
     return switch (Lz4Runtime.selected()) {
       case NATIVE -> new AdmittedCodec.Cost(4_096 + maxDecoded, working);
@@ -192,13 +192,13 @@ final class CodecsTest {
     return new Admitted.Planned<>(entry(name, sourceSize), name, codec, frame, storedSize);
   }
 
-  private static Admitted.Planned<String> segmented(
+  static Admitted.Planned<String> segmented(
       String name, long sourceSize, PayloadCodec entryCodec, Admitted.Segment... segments) {
     return new Admitted.Planned<>(entry(name, sourceSize), name, entryCodec, new byte[0])
         .segmented(name, List.of(segments));
   }
 
-  private static Admitted.Segment segment(long raw, long stored, PayloadCodec codec, int owner) {
+  static Admitted.Segment segment(long raw, long stored, PayloadCodec codec, int owner) {
     return new Admitted.Segment(raw, stored, codec, owner);
   }
 
