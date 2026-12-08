@@ -37,12 +37,15 @@ public final class OwnedArchive implements OpenArchive {
   private final long metadataBytes;
   private final Set<Content> children = Collections.newSetFromMap(new IdentityHashMap<>());
 
-  /** The codecs this archive's cursors have admitted; guarded by {@link #lifetime}. */
-  private final ReadCodecs codecs = new ReadCodecs();
+  /**
+   * The codecs admitted across index loading and content cursors, inherited from {@link
+   * IndexSession}; guarded by {@link #lifetime}.
+   */
+  private final ReadCodecs codecs;
 
   private boolean closed;
 
-  /** Adopts the validated index and the sole backing handle after the loader completes. */
+  /** Adopts the validated index, admitted codecs, and sole backing handle after load completes. */
   private OwnedArchive(
       ArchiveInput input,
       ResourceLimits limits,
@@ -50,7 +53,8 @@ public final class OwnedArchive implements OpenArchive {
       ResourceBudget budget,
       ArchiveInspection inspection,
       List<StoredEntry> entries,
-      long metadataBytes) {
+      long metadataBytes,
+      ReadCodecs codecs) {
     this.input = input;
     this.limits = limits;
     this.context = context;
@@ -58,6 +62,7 @@ public final class OwnedArchive implements OpenArchive {
     this.inspection = inspection;
     this.entries = List.copyOf(entries);
     this.metadataBytes = metadataBytes;
+    this.codecs = codecs;
   }
 
   /** Internal format integration seam; loaders validate metadata without reading payloads. */
@@ -136,7 +141,14 @@ public final class OwnedArchive implements OpenArchive {
       IndexSession session = new IndexSession(input, budget, context, limits, policy);
       ArchiveInspection inspection = session.complete(Objects.requireNonNull(loader.load(session)));
       return new OwnedArchive(
-          input, limits, context, budget, inspection, session.entries(), budget.metadataBytes());
+          input,
+          limits,
+          context,
+          budget,
+          inspection,
+          session.entries(),
+          budget.metadataBytes(),
+          session.codecs());
     } catch (IOException | RuntimeException | Error cause) {
       // The input closes before the failure is handed over, so even a rethrown stop releases it.
       IOException closing = null;
@@ -244,64 +256,46 @@ public final class OwnedArchive implements OpenArchive {
         public EntryContent openContent() throws IOException {
           synchronized (lifetime) {
             if (closed) throw new ClosedChannelException();
-            if (stored.metadata().decodedSize() > limits.maxDecodedBytes()) {
-              FailureRetention retention = new FailureRetention(limits, contentOperation());
-              retention.assessment(inspection.assessment());
-              retention.accept(
-                  contentContext(ordinal)
-                      .limit(
-                          "maxDecodedBytes",
-                          limits.maxDecodedBytes(),
-                          Long.toString(stored.metadata().decodedSize())));
-              throw retention.finish(List.of());
-            }
-            // The archive admits each codec the first time a cursor needs it. A BSA frame pins its
-            // provider here, before its credit is reserved, so the credit charges the decoder that
-            // will run. Raw LZ4 is admitted when read() first decodes a block instead, which keeps
-            // its capability failure located at the entry; until then the cursor charges only its
-            // decoded copy. Each raw decode's working set is charged separately, by
-            // decodeRawLz4 just before that call, never folded into this credit: here its
-            // exhaustion would surface from openContent without the entry name, not from read().
-            // The credit is the admitted codec's cost plus the cursor's own decoded copy, each
-            // zero for the codecs it does not apply to.
-            AdmittedCodec codec =
-                stored.codec().decodesWholeBlocks()
-                    ? null
-                    : admitted(stored.codec(), contentContext(stored.metadata().ordinal()));
-            AdmittedCodec.Cost cost =
-                codec == null
-                    ? new AdmittedCodec.Cost(0, 0)
-                    : codec.decodeCost(stored.streamSize(), stored.metadata().decodedSize());
-            ResourceBudget.Lease credit;
+            IoContext payloadContext = contentContext(stored);
             try {
-              credit =
-                  budget.reserve(
+              if (stored.metadata().decodedSize() > limits.maxDecodedBytes()) {
+                throw payloadContext.limit(
+                    "maxDecodedBytes",
+                    limits.maxDecodedBytes(),
+                    Long.toString(stored.metadata().decodedSize()));
+              }
+              // The archive admits each codec the first time a cursor needs it (inheriting
+              // IndexSession's admitted codecs). A BSA frame pins its provider here before its
+              // credit is reserved, so the credit charges the decoder that will run. Raw LZ4 keeps
+              // lazy admission on first block decode in read() so single-threaded callers only
+              // charge the decoded copy at open; each raw decode's working set is reserved
+              // transiently in decodeRawLz4.
+              AdmittedCodec codec =
+                  stored.codec().decodesWholeBlocks()
+                      ? null
+                      : admitted(stored.codec(), payloadContext);
+              AdmittedCodec.Cost cost =
+                  codec == null
+                      ? new AdmittedCodec.Cost(0, 0)
+                      : codec.decodeCost(stored.streamSize(), stored.metadata().decodedSize());
+              ResourceBudget.Lease credit =
+                  reserve(
                       OPEN_CURSOR_HEAP_BYTES + decodedCopyHeap(stored) + cost.heapBytes(),
                       cost.nativeBytes(),
-                      0,
-                      0);
-            } catch (ArchiveException capacity) {
-              // Query children own READ_CONTENT evidence; mutation children retain their operation.
-              FailureRetention retention = new FailureRetention(limits, contentOperation());
-              retention.assessment(inspection.assessment());
-              retention.accept(
-                  contentContext(ordinal)
-                      .failure(
-                          capacity.kind(),
-                          capacity.primaryFailure().diagnosticIdentifier().orElseThrow(),
-                          capacity.getCause()));
-              throw retention.finish(List.of());
-            }
-            Content content;
-            try {
-              content = new Content(stored, credit, codec);
+                      payloadContext);
+              Content content;
+              try {
+                content = new Content(stored, credit, codec, payloadContext);
+              } catch (Throwable failure) {
+                // Decoder creation failed before the child could adopt the reserved credits.
+                credit.close();
+                throw failure;
+              }
+              children.add(content);
+              return content;
             } catch (ArchiveException failure) {
-              // Decoder creation failed before the child could adopt the reserved credits.
-              credit.close();
-              throw failure;
+              throw contentFailure(ordinal, inspection.assessment(), failure);
             }
-            children.add(content);
-            return content;
           }
         }
       };
@@ -332,15 +326,52 @@ public final class OwnedArchive implements OpenArchive {
     }
   }
 
-  /** Creates the consumer-thread operation location for payload and per-channel policy failures. */
-  private IoContext contentContext(long ordinal) {
+  /**
+   * Reserves cursor or decode credits from the archive's budget, relocating any capacity failure
+   * onto {@code location} so its operation, phase, ordinal, and entry display name match the
+   * failing entry.
+   */
+  private ResourceBudget.Lease reserve(long heapBytes, long nativeBytes, IoContext location)
+      throws ArchiveException {
+    try {
+      return budget.reserve(heapBytes, nativeBytes, 0, 0);
+    } catch (ArchiveException capacity) {
+      throw location.relocated(capacity);
+    }
+  }
+
+  /**
+   * Retains structural or prior validation evidence on an entry-scoped failure and records a
+   * corrupt payload as REJECTED at {@code ordinal} without mutating the detached structural
+   * assessment. Non-FORMAT failures make no new content-validity claim.
+   */
+  private ArchiveException contentFailure(
+      long ordinal, ArchiveAssessment prior, ArchiveException cause) {
+    FailureRetention retention = new FailureRetention(limits, contentOperation());
+    retention.assessment(prior);
+    retention.accept(cause);
+    if (cause.kind() == FailureKind.FORMAT) {
+      retention.latestAssessment(
+          new ArchiveAssessment(
+              ArchiveDisposition.REJECTED,
+              new ValidationExtent.Payloads(Set.of(ordinal)),
+              retention.diagnostics()));
+    }
+    return retention.finish(List.of());
+  }
+
+  /**
+   * Creates the consumer-thread operation location for entry-scoped open and read failures,
+   * carrying the entry's display name alongside the archive path and role.
+   */
+  private IoContext contentContext(StoredEntry stored) {
     return new IoContext(
         context.role(),
         context.path(),
-        context.entryName(),
+        Optional.of(stored.metadata().displayName()),
         contentOperation(),
         OperationPhase.PROCESSING,
-        OptionalLong.of(ordinal));
+        OptionalLong.of(stored.metadata().ordinal()));
   }
 
   /**
@@ -379,6 +410,7 @@ public final class OwnedArchive implements OpenArchive {
   private final class Content implements EntryContent {
     private final StoredEntry stored;
     private final ResourceBudget.Lease credit;
+    private final IoContext payloadContext;
 
     /** The entry's admitted codec, or null for raw LZ4, which is admitted at its first decode. */
     private final AdmittedCodec codec;
@@ -401,23 +433,31 @@ public final class OwnedArchive implements OpenArchive {
      * Adopts reserved credits and creates at most one parent-owned ordinary-payload decoder.
      *
      * @param codec the codec openContent admitted, or null for raw LZ4
+     * @param payloadContext the entry-scoped location for every failure from this cursor
      * @throws ArchiveException if the LZ4 frame decoder cannot be created
      */
-    private Content(StoredEntry stored, ResourceBudget.Lease credit, AdmittedCodec codec)
+    private Content(
+        StoredEntry stored,
+        ResourceBudget.Lease credit,
+        AdmittedCodec codec,
+        IoContext payloadContext)
         throws ArchiveException {
       this.stored = stored;
       this.credit = credit;
       this.codec = codec;
+      this.payloadContext = payloadContext;
       // Ordinary stored content keeps the copy loop in read(), whose completion shares close's
       // linearization point; DDS entries create one decoder per chunk in readDds instead.
       decoder =
           stored.header() == null && codec != null && codec.codec() != PayloadCodec.STORED
               ? codec.decoder(
-                  (offset, bytes) -> input.readExact(Math.addExact(stored.offset(), offset), bytes),
+                  (offset, bytes) ->
+                      input.readExact(
+                          Math.addExact(stored.offset(), offset), bytes, payloadContext),
                   stored.streamSize(),
                   stored.metadata().decodedSize(),
                   credit,
-                  contentContext(stored.metadata().ordinal()))
+                  payloadContext)
               : null;
     }
 
@@ -467,7 +507,8 @@ public final class OwnedArchive implements OpenArchive {
                       stored.metadata().decodedSize() - position);
           ByteBuffer window = destination.slice();
           window.limit(count);
-          if (count > 0) input.readExact(Math.addExact(stored.offset(), position), window);
+          if (count > 0)
+            input.readExact(Math.addExact(stored.offset(), position), window, payloadContext);
           synchronized (lifetime) {
             // Completion and close share a linearization point even if the native read succeeded.
             if (!open || closed) throw new AsynchronousCloseException();
@@ -502,7 +543,10 @@ public final class OwnedArchive implements OpenArchive {
             // Failed provider completions must honor the same close decision as successful reads.
             if (!open || closed) throw new AsynchronousCloseException();
             close();
-            throw payloadFailure(cause);
+            throw contentFailure(
+                stored.metadata().ordinal(),
+                assessment == null ? inspection.assessment() : assessment,
+                cause);
           }
         }
       }
@@ -560,7 +604,6 @@ public final class OwnedArchive implements OpenArchive {
      */
     private ByteBuffer decodeRawLz4(long offset, long streamSize, long decodedSize)
         throws IOException {
-      IoContext payloadContext = contentContext(stored.metadata().ordinal());
       AdmittedCodec.checkDecodeSize(stored.codec(), streamSize, decodedSize, payloadContext);
       ByteBuffer decoded = ByteBuffer.allocate(Math.toIntExact(decodedSize));
       Checkpoint interruption =
@@ -572,9 +615,10 @@ public final class OwnedArchive implements OpenArchive {
       AdmittedCodec raw = admitted(stored.codec(), payloadContext);
       interruption.check();
       AdmittedCodec.Cost cost = raw.decodeCost(streamSize, decodedSize);
-      try (var lease = budget.reserve(cost.heapBytes(), cost.nativeBytes(), 0, 0)) {
+      try (var lease = reserve(cost.heapBytes(), cost.nativeBytes(), payloadContext)) {
         raw.decode(
-            (relative, bytes) -> input.readExact(Math.addExact(offset, relative), bytes),
+            (relative, bytes) ->
+                input.readExact(Math.addExact(offset, relative), bytes, payloadContext),
             streamSize,
             decodedSize,
             (relative, bytes) -> {
@@ -613,7 +657,6 @@ public final class OwnedArchive implements OpenArchive {
           if (count >= 0) return count;
           decodedRawLz4 = null;
         } else {
-          IoContext payloadContext = contentContext(stored.metadata().ordinal());
           // A stored chunk holds its unpacked bytes verbatim, whatever the entry's codec.
           AdmittedCodec chunkCodec =
               chunk.packedSize() > 0 ? codec : admitted(PayloadCodec.STORED, payloadContext);
@@ -624,7 +667,8 @@ public final class OwnedArchive implements OpenArchive {
               decoder =
                   chunkCodec.decoder(
                       (offset, bytes) ->
-                          input.readExact(Math.addExact(chunk.payloadOffset(), offset), bytes),
+                          input.readExact(
+                              Math.addExact(chunk.payloadOffset(), offset), bytes, payloadContext),
                       chunk.packedSize(),
                       chunk.unpackedSize(),
                       credit,
@@ -640,71 +684,6 @@ public final class OwnedArchive implements OpenArchive {
         chunkIndex++;
       }
       return -1;
-    }
-
-    /**
-     * Retains earlier evidence and records a corrupt selected payload without reclassifying the
-     * detached structural assessment. Provider I/O failures make no new content-validity claim.
-     */
-    private ArchiveException payloadFailure(ArchiveException cause) {
-      FailureRetention retention = new FailureRetention(limits, contentOperation());
-      retention.assessment(assessment == null ? inspection.assessment() : assessment);
-      List<Diagnostic> diagnostics =
-          cause.diagnostics().stream()
-              .map(
-                  diagnostic ->
-                      new Diagnostic(
-                          diagnostic.identifier(),
-                          diagnostic.severity(),
-                          contentOperation(),
-                          OperationPhase.PROCESSING,
-                          payloadLocation(diagnostic.location()),
-                          diagnostic.values(),
-                          diagnostic.explanation()))
-              .toList();
-      Failure original = cause.primaryFailure();
-      Failure primary =
-          new Failure(
-              original.kind(),
-              OperationPhase.PROCESSING,
-              OptionalLong.of(stored.metadata().ordinal()),
-              original.diagnosticIdentifier(),
-              Optional.of(
-                  payloadLocation(original.location().orElse(DiagnosticLocation.operation()))),
-              original.cause());
-      retention.accept(
-          new ArchiveException(
-              cause.getMessage(),
-              primary,
-              diagnostics,
-              cause.artifacts(),
-              Optional.empty(),
-              cause.secondaryFailures()));
-      if (cause.kind() == FailureKind.FORMAT) {
-        retention.latestAssessment(
-            new ArchiveAssessment(
-                ArchiveDisposition.REJECTED,
-                new ValidationExtent.Payloads(Set.of(stored.metadata().ordinal())),
-                retention.diagnostics()));
-      }
-      return retention.finish(List.of());
-    }
-
-    /**
-     * Adds the selected entry while preserving the encoded field and span evidence. The archive's
-     * path fills the slot its role selects, so a read of the operation's own staged output keeps
-     * the original archive slot and names the staged part as its artifact.
-     */
-    private DiagnosticLocation payloadLocation(DiagnosticLocation original) {
-      boolean source = context.role() == IoContext.Role.SOURCE;
-      // Unlike IoContext.location, the original record's own slot on the other side survives.
-      return new DiagnosticLocation(
-          source ? context.path() : original.archive(),
-          OptionalLong.of(stored.metadata().ordinal()),
-          Optional.of(stored.metadata().displayName()),
-          original.field(),
-          original.byteSpan(),
-          source ? original.artifact() : context.path());
     }
 
     /**

@@ -67,7 +67,10 @@ public final class IndexSession {
   private final Set<NormalizedNameIdentity> identities = new HashSet<>();
   private final List<Span> spans = new ArrayList<>();
 
-  /** The codecs payload prefixes have admitted; the session's thread confinement guards it. */
+  /**
+   * The codecs payload prefixes have admitted; confined to the opening thread until handed to
+   * {@link OwnedArchive} on load completion.
+   */
   private final ReadCodecs codecs = new ReadCodecs();
 
   private long expected = -1;
@@ -184,6 +187,13 @@ public final class IndexSession {
   /** Returns the admitted payload table in archive order. */
   List<StoredEntry> entries() {
     return entries;
+  }
+
+  /**
+   * Returns this session's admitted codecs for handoff to {@link OwnedArchive} on load completion.
+   */
+  ReadCodecs codecs() {
+    return codecs;
   }
 
   /** Returns how many codec admissions this session has performed; a test seam. */
