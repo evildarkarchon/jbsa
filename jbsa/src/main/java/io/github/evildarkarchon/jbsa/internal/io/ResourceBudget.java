@@ -11,6 +11,12 @@ import java.util.Objects;
  * Per-open resource admission; reservations precede allocations and are released by their owners.
  */
 public final class ResourceBudget implements AutoCloseable {
+  /** Conservative heap allowance per indexed entry, shared by index admission and readback. */
+  static final long ENTRY_INDEX_HEAP_BYTES = 512;
+
+  /** Conservative heap multiplier per encoded metadata byte, shared by metadata and readback. */
+  static final long METADATA_HEAP_MULTIPLIER = 8;
+
   private final ResourceLimits limits;
   private final IoContext context;
   private final long heapCeiling;
@@ -125,7 +131,7 @@ public final class ResourceBudget implements AutoCloseable {
     long next =
         semanticTotal(metadataBytes, encodedBytes, limits.maxMetadataBytes(), "maxMetadataBytes");
     // Encoded names and tables expand into parsed objects; reserve before decoding or allocating.
-    reserve(estimatedHeap(encodedBytes, 8), 0, 0, 0);
+    reserve(estimatedHeap(encodedBytes, METADATA_HEAP_MULTIPLIER), 0, 0, 0);
     metadataBytes = next;
   }
 
@@ -149,7 +155,7 @@ public final class ResourceBudget implements AutoCloseable {
   /** Reserves the conservative per-entry object allowance until budget close, before allocation. */
   public synchronized void entryIndex(long count) throws ArchiveException {
     checkEntries(count);
-    reserve(estimatedHeap(count, 512), 0, 0, 0);
+    reserve(estimatedHeap(count, ENTRY_INDEX_HEAP_BYTES), 0, 0, 0);
   }
 
   /** Ends the budget lifetime; outstanding leases may still close harmlessly and idempotently. */
@@ -160,11 +166,53 @@ public final class ResourceBudget implements AutoCloseable {
   }
 
   /**
+   * Atomically reserves estimated reader heap (indexed entries, parsed metadata, fixed reader
+   * overhead, and caller-owned extras) alongside native and handle credits under a single lock.
+   * Unlike {@link #entryIndex} and {@link #metadata}, this does not bill semantic limits.
+   */
+  synchronized Lease reserveReader(
+      long entries,
+      long metadataBytes,
+      long fixedHeap,
+      long extraHeap,
+      long extraNative,
+      long handles)
+      throws ArchiveException {
+    nonnegative(entries);
+    nonnegative(metadataBytes);
+    nonnegative(fixedHeap);
+    nonnegative(extraHeap);
+    nonnegative(extraNative);
+    nonnegative(handles);
+    ensureOpen();
+    long indexHeap = estimatedHeap(entries, ENTRY_INDEX_HEAP_BYTES);
+    long metadataHeap = estimatedHeap(metadataBytes, METADATA_HEAP_MULTIPLIER);
+    long totalHeap = addHeap(addHeap(addHeap(indexHeap, metadataHeap), fixedHeap), extraHeap);
+    return reserve(totalHeap, extraNative, handles, 0);
+  }
+
+  /**
    * Rejects an unrepresentable internal estimate as capacity exhaustion rather than format damage.
    */
-  private long estimatedHeap(long count, long width) throws ArchiveException {
+  synchronized long estimatedHeap(long count, long width) throws ArchiveException {
+    ensureOpen();
     try {
       return Math.multiplyExact(count, width);
+    } catch (ArithmeticException cause) {
+      throw capacity();
+    }
+  }
+
+  /**
+   * Sums nonnegative internal heap estimates, rejecting signed-long overflow as capacity
+   * exhaustion.
+   */
+  public synchronized long addHeap(long left, long right) throws ArchiveException {
+    ensureOpen();
+    nonnegative(left);
+    nonnegative(right);
+    try {
+      return Math.addExact(left, right);
     } catch (ArithmeticException cause) {
       throw capacity();
     }

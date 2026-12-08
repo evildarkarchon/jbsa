@@ -79,7 +79,9 @@ final class StabilizedEmitter {
                 stabilized.replay().write(part, layout, output);
                 completed.add(PartStaging.archivePart(request, number, output, part));
               },
-              admitted.readback(part, layout),
+              admitted.readback(),
+              part,
+              layout,
               run));
     }
     // Progress already entered PROCESSING above, and the parts have consumed stabilization once

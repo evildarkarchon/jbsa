@@ -20,7 +20,7 @@ import java.util.Objects;
  * @param resources where emitters register caller-owned resources for the template to close
  * @param workers the worker selection snapshot taken right after {@link OperationSession#begin}
  * @param codecs every codec the request admitted, by the requiredCodecs step right after {@code
- *     admit}. Costs, encoders and readback declarations all take their codec from here.
+ *     admit}. Costs, encoders, and readback costing all take their codec from here.
  */
 record Run(
     PackRequest request,

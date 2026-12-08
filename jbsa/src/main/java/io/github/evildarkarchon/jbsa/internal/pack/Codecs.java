@@ -95,31 +95,83 @@ final class Codecs {
    * Returns the codec credits one part's readback charges, under the codecs this request admitted,
    * so readback charges the same rule, under the same provider, as the read. The reader opens one
    * entry at a time, so one codec is live at once: the credit is the largest decode cost of any
-   * declared codec, plus the decoded copy its reader holds of the part's largest whole block
-   * ({@link PayloadCodec#decodedCopyBytes}, which only a whole-block codec holds).
+   * codec present in the part, plus the decoded copy its reader holds of that codec's largest whole
+   * block ({@link PayloadCodec#decodedCopyBytes}, which only a whole-block codec holds).
    *
-   * <p>Each codec is costed for the declared block sizes, as the reader costs each decode call: the
-   * streaming codecs cost the same at any size, and raw LZ4 costs the part's largest actual block.
-   * Charging raw LZ4's dispatch-limit worst case instead put about 32 MiB on the portable
-   * provider's heap for any raw-LZ4 part, so readback failed whenever the heap ceiling was below
-   * that, however small the part (#102).
+   * <p>Segmented entries ({@link Admitted.Emission.SetOwners}) are scanned through their resolved
+   * {@link Admitted.Segment}s, so an entry sharing a stored owner is costed as stored; unsegmented
+   * entries ({@link Admitted.Emission.PerPartRecords} and {@link Admitted.Emission.Streamed}) are
+   * scanned through the entry's own codec, subtracting its frame length from its stored size and
+   * taking its source size as the decoded size. An all-stored part charges zero codec credits.
    *
-   * @throws IllegalStateException when a declared codec was not admitted, which is a JBSA bug
+   * <p>Each codec is costed for its own largest actual block sizes, as the reader costs each decode
+   * call: streaming codecs cost the same at any size, and whole-block codecs cost the part's
+   * largest actual block rather than a dispatch-limit worst case (#102).
+   *
+   * @throws IllegalStateException when a codec present in the part was not admitted, or an
+   *     unsegmented whole-block entry has {@link Planned#UNKNOWN_SIZE} or a stored size smaller
+   *     than its frame, which is a JBSA bug
    */
-  AdmittedCodec.Cost readbackCost(Admitted.Readback readback) {
+  AdmittedCodec.Cost readbackCost(List<? extends Planned<?>> part) {
+    var usage = new EnumMap<PayloadCodec, BlockBounds>(PayloadCodec.class);
+    for (Planned<?> entry : part) {
+      if (!entry.segments().isEmpty()) {
+        for (Admitted.Segment segment : entry.segments()) {
+          recordPayload(usage, segment.codec(), segment.storedSize(), segment.rawSize());
+        }
+      } else {
+        PayloadCodec codec = entry.codec();
+        long storedPayload = codec.decodesWholeBlocks() ? unsegmentedStoredPayload(entry) : 0;
+        recordPayload(usage, codec, storedPayload, entry.source().size());
+      }
+    }
     long heap = 0, nativeBytes = 0;
-    for (PayloadCodec codec : readback.decodes()) {
+    for (var used : usage.entrySet()) {
+      PayloadCodec codec = used.getKey();
+      BlockBounds bounds = used.getValue();
       AdmittedCodec found = admitted.get(codec);
       if (found == null)
         throw new IllegalStateException(codec + " is read back without being admitted");
-      AdmittedCodec.Cost decode =
-          found.decodeCost(readback.largestStoredBlock(), readback.largestDecodedBlock());
+      AdmittedCodec.Cost decode = found.decodeCost(bounds.maxStored, bounds.maxDecoded);
       heap =
           Math.max(
-              heap, decode.heapBytes() + codec.decodedCopyBytes(readback.largestDecodedBlock()));
+              heap, Math.addExact(decode.heapBytes(), codec.decodedCopyBytes(bounds.maxDecoded)));
       nativeBytes = Math.max(nativeBytes, decode.nativeBytes());
     }
     return new AdmittedCodec.Cost(heap, nativeBytes);
+  }
+
+  /** Records one payload span's codec presence and, for whole-block codecs, its block sizes. */
+  private static void recordPayload(
+      Map<PayloadCodec, BlockBounds> usage, PayloadCodec codec, long storedSize, long decodedSize) {
+    BlockBounds bounds = usage.computeIfAbsent(codec, ignored -> new BlockBounds());
+    if (codec.decodesWholeBlocks()) bounds.record(storedSize, decodedSize);
+  }
+
+  /** Extracts an unsegmented whole-block entry's payload extent after its optional frame prefix. */
+  private static long unsegmentedStoredPayload(Planned<?> entry) {
+    if (entry.storedSize() == Planned.UNKNOWN_SIZE)
+      throw new IllegalStateException(
+          entry.codec() + " entry " + entry.source().displayName() + " has unknown stored size");
+    long storedPayload = entry.storedSize() - entry.frame().length;
+    if (storedPayload < 0)
+      throw new IllegalStateException(
+          entry.codec()
+              + " entry "
+              + entry.source().displayName()
+              + " stored size is smaller than its frame");
+    return storedPayload;
+  }
+
+  /** Largest stored and decoded block sizes seen for one codec across a part's payloads. */
+  private static final class BlockBounds {
+    private long maxStored;
+    private long maxDecoded;
+
+    private void record(long stored, long decoded) {
+      maxStored = Math.max(maxStored, stored);
+      maxDecoded = Math.max(maxDecoded, decoded);
+    }
   }
 
   /**

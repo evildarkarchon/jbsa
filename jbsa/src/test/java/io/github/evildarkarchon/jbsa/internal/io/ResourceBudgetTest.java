@@ -146,6 +146,13 @@ final class ResourceBudgetTest {
           assertThrows(ArchiveException.class, () -> budget.metadata(Long.MAX_VALUE));
       assertEquals(
           "io.resource-capacity", metadata.primaryFailure().diagnosticIdentifier().orElseThrow());
+      assertEquals(30, budget.addHeap(10, 20));
+      ArchiveException sumOverflow =
+          assertThrows(ArchiveException.class, () -> budget.addHeap(Long.MAX_VALUE, 1));
+      assertEquals(FailureKind.POLICY, sumOverflow.kind());
+      assertEquals(
+          "io.resource-capacity",
+          sumOverflow.primaryFailure().diagnosticIdentifier().orElseThrow());
     }
   }
 
@@ -160,6 +167,8 @@ final class ResourceBudgetTest {
     assertThrows(IllegalArgumentException.class, () -> budget.reserve(0, 0, 0, -1));
     assertThrows(IllegalArgumentException.class, () -> budget.metadata(-1));
     assertThrows(IllegalArgumentException.class, () -> budget.entryIndex(-1));
+    assertThrows(IllegalArgumentException.class, () -> budget.addHeap(-1, 0));
+    assertThrows(IllegalArgumentException.class, () -> budget.addHeap(0, -1));
     budget.close();
     lease.close();
     lease.close();
@@ -167,6 +176,7 @@ final class ResourceBudgetTest {
     assertThrows(IllegalStateException.class, () -> budget.reserve(0, 0, 0, 0));
     assertThrows(IllegalStateException.class, () -> budget.metadata(0));
     assertThrows(IllegalStateException.class, () -> budget.entryIndex(0));
+    assertThrows(IllegalStateException.class, () -> budget.addHeap(0, 0));
   }
 
   /** Competing children cannot admit the same handle credit while the winner retains its lease. */
@@ -236,6 +246,144 @@ final class ResourceBudgetTest {
         assertNotNull(returned);
       }
     }
+  }
+
+  /**
+   * Reader reservation charges exact index, metadata, cursor, extra, and handle credits in one
+   * lease and returns all of them idempotently on close without billing semantic limits.
+   */
+  @Test
+  void reservesExactReaderCreditsAndReleasesIdempotently() throws Exception {
+    // 3 entries * 512 + 10 metadata * 8 + 512 cursor + 100 extra = 2228 heap; 250 native; 1 handle.
+    try (ResourceBudget budget = new ResourceBudget(limits(0, 0, 0), CONTEXT, 2228, 250, 1)) {
+      ResourceBudget.Lease lease = OwnedArchive.reserveForRead(budget, 3, 10, 100, 250);
+      assertThrows(ArchiveException.class, () -> budget.reserve(1, 0, 0, 0));
+      assertThrows(ArchiveException.class, () -> budget.reserve(0, 1, 0, 0));
+      assertThrows(ArchiveException.class, () -> budget.reserve(0, 0, 1, 0));
+      lease.close();
+      lease.close();
+      try (ResourceBudget.Lease all = budget.reserve(2228, 250, 1, 0)) {
+        assertNotNull(all);
+      }
+    }
+    // Zero entries, metadata, and extras still charge the 512-byte open cursor and 1 handle.
+    try (ResourceBudget budget = new ResourceBudget(limits(0, 0, 0), CONTEXT, 512, 0, 1)) {
+      try (ResourceBudget.Lease minimal = OwnedArchive.reserveForRead(budget, 0, 0, 0, 0)) {
+        assertNotNull(minimal);
+        assertThrows(ArchiveException.class, () -> budget.reserve(1, 0, 0, 0));
+        assertThrows(ArchiveException.class, () -> budget.reserve(0, 0, 1, 0));
+      }
+      try (ResourceBudget.Lease all = budget.reserve(512, 0, 1, 0)) {
+        assertNotNull(all);
+      }
+    }
+  }
+
+  /**
+   * Reader reservation rejects null budgets and negative quantities before arithmetic or mutation.
+   */
+  @Test
+  void rejectsNullBudgetAndNegativeReaderQuantitiesWithoutMutatingState() throws Exception {
+    assertThrows(NullPointerException.class, () -> OwnedArchive.reserveForRead(null, 0, 0, 0, 0));
+    try (ResourceBudget budget = new ResourceBudget(limits(100, 100, 100), CONTEXT, 1024, 16, 1)) {
+      // Negative entries/metadata must fail even when other terms would make the sum nonnegative.
+      assertThrows(
+          IllegalArgumentException.class, () -> OwnedArchive.reserveForRead(budget, -1, 0, 512, 0));
+      assertThrows(
+          IllegalArgumentException.class, () -> OwnedArchive.reserveForRead(budget, 0, -1, 512, 0));
+      assertThrows(
+          IllegalArgumentException.class, () -> OwnedArchive.reserveForRead(budget, 1, 0, -1, 0));
+      assertThrows(
+          IllegalArgumentException.class, () -> OwnedArchive.reserveForRead(budget, 0, 0, 0, -1));
+      // Negative validation must precede overflow arithmetic.
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> OwnedArchive.reserveForRead(budget, Long.MAX_VALUE, 0, 0, -1));
+      // Budget remains completely unconsumed after every rejected request.
+      try (ResourceBudget.Lease all = budget.reserve(1024, 16, 1, 0)) {
+        assertNotNull(all);
+      }
+    }
+  }
+
+  /**
+   * Any signed-long overflow in reader heap estimation maps to POLICY io.resource-capacity even
+   * when the budget's heap ceiling is Long.MAX_VALUE.
+   */
+  @Test
+  void rejectsReaderHeapOverflowAsCapacityExhaustionUnderMaxHeapCeiling() throws Exception {
+    try (ResourceBudget budget =
+        new ResourceBudget(
+            limits(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE),
+            CONTEXT,
+            Long.MAX_VALUE,
+            Long.MAX_VALUE,
+            1)) {
+      long[][] overflowing = {
+        {Long.MAX_VALUE / 512 + 1, 0, 0, 0},
+        {Long.MAX_VALUE, 0, 0, 0},
+        {0, Long.MAX_VALUE / 8 + 1, 0, 0},
+        {0, Long.MAX_VALUE, 0, 0},
+        {Long.MAX_VALUE / 1024 + 1, Long.MAX_VALUE / 16 + 1, 0, 0},
+        // (Long.MAX_VALUE / 512) * 512 = Long.MAX_VALUE - 511; adding the 512-byte cursor wraps.
+        {Long.MAX_VALUE / 512, 0, 0, 0},
+        // 512 cursor + (Long.MAX_VALUE - 511) wraps to Long.MIN_VALUE.
+        {0, 0, Long.MAX_VALUE - 511, 0},
+      };
+      for (long[] args : overflowing) {
+        assertReaderCapacityExhausted(budget, args[0], args[1], args[2], args[3]);
+      }
+      // Exact Long.MAX_VALUE total heap remains admissible after every rejected overflow.
+      try (ResourceBudget.Lease max =
+          OwnedArchive.reserveForRead(budget, 0, 0, Long.MAX_VALUE - 512, Long.MAX_VALUE)) {
+        assertNotNull(max);
+      }
+    }
+  }
+
+  /**
+   * Reader reservation rolls back atomically when any single dimension is exhausted and rejects a
+   * closed budget even when quantities would overflow.
+   */
+  @Test
+  void rejectsExhaustedReaderDimensionAtomicallyAndRejectsClosedBudget() throws Exception {
+    ResourceBudget budget = new ResourceBudget(limits(100, 100, 100), CONTEXT, 1500, 100, 1);
+    // Heap exhausted (2 * 512 + 10 * 8 + 512 + 100 = 1716 > 1500); native and handle untouched.
+    assertReaderCapacityExhausted(budget, 2, 10, 100, 100);
+    // Native exhausted (101 > 100); heap and handle untouched.
+    assertReaderCapacityExhausted(budget, 1, 10, 100, 101);
+    // Handle exhausted while held by another lease; heap and native remain completely free.
+    try (ResourceBudget.Lease heldHandle = budget.reserve(0, 0, 1, 0)) {
+      assertNotNull(heldHandle);
+      assertReaderCapacityExhausted(budget, 1, 10, 100, 100);
+      try (ResourceBudget.Lease remaining = budget.reserve(1500, 100, 0, 0)) {
+        assertNotNull(remaining);
+      }
+    }
+    try (ResourceBudget.Lease all = budget.reserve(1500, 100, 1, 0)) {
+      assertNotNull(all);
+    }
+    budget.close();
+    assertThrows(
+        IllegalStateException.class, () -> OwnedArchive.reserveForRead(budget, 0, 0, 0, 0));
+    assertThrows(
+        IllegalStateException.class,
+        () -> OwnedArchive.reserveForRead(budget, Long.MAX_VALUE, 0, 0, 0));
+  }
+
+  /** Asserts that a reader reservation fails with empty-valued POLICY io.resource-capacity. */
+  private static void assertReaderCapacityExhausted(
+      ResourceBudget budget, long entries, long metadataBytes, long extraHeap, long extraNative) {
+    ArchiveException exhausted =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                OwnedArchive.reserveForRead(
+                    budget, entries, metadataBytes, extraHeap, extraNative));
+    assertEquals(FailureKind.POLICY, exhausted.kind());
+    assertEquals(
+        "io.resource-capacity", exhausted.primaryFailure().diagnosticIdentifier().orElseThrow());
+    assertTrue(exhausted.diagnostics().getFirst().values().isEmpty());
   }
 
   /** Constructs semantic limits with unrelated ceilings left at their documented defaults. */

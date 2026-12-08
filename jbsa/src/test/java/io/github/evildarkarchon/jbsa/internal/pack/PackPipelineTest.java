@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -1225,10 +1224,10 @@ class PackPipelineTest {
         }
 
         @Override
-        public Readback readback(List<Planned<String>> part, Layout layout) {
+        public Optional<Readback> readback() {
           return readback
-              ? new Readback("memory.noncanonical-staged-output", 0, 0, 1, Set.of(), 0, 0)
-              : null;
+              ? Optional.of(new Readback("memory.noncanonical-staged-output"))
+              : Optional.empty();
         }
 
         @Override
