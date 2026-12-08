@@ -27,6 +27,9 @@ public final class OwnedArchive implements OpenArchive {
   /** Base heap allowance reserved for each open sequential content cursor. */
   private static final long OPEN_CURSOR_HEAP_BYTES = 512;
 
+  /** Bounded timed wait between cooperative cancellation checks while awaiting decode credits. */
+  private static final long CREDIT_WAIT_MILLIS = 20L;
+
   private final Object lifetime = new Object();
   private final ArchiveInput input;
   private final ResourceLimits limits;
@@ -124,7 +127,33 @@ public final class OwnedArchive implements OpenArchive {
   static OwnedArchive load(
       ArchiveInput input, ResourceLimits limits, IoContext context, IndexLoader loader)
       throws IOException {
-    return load(input, limits, context, DiagnosticPolicy.standard(), loader);
+    return load(
+        input,
+        limits,
+        context,
+        DiagnosticPolicy.standard(),
+        new ResourceBudget(limits, context),
+        loader);
+  }
+
+  /**
+   * Adopts an input with an explicit budget for deterministic tight-ceiling concurrency and
+   * exhaustion tests.
+   */
+  static OwnedArchive load(
+      ArchiveInput input,
+      ResourceLimits limits,
+      IoContext context,
+      ResourceBudget budget,
+      IndexLoader loader)
+      throws IOException {
+    return load(
+        input,
+        limits,
+        context,
+        DiagnosticPolicy.standard(),
+        Objects.requireNonNull(budget, "budget"),
+        loader);
   }
 
   /** Owns the same failure-safe lifetime with an explicitly selected diagnostic policy. */
@@ -135,7 +164,18 @@ public final class OwnedArchive implements OpenArchive {
       DiagnosticPolicy policy,
       IndexLoader loader)
       throws IOException {
-    ResourceBudget budget = new ResourceBudget(limits, context);
+    return load(input, limits, context, policy, new ResourceBudget(limits, context), loader);
+  }
+
+  /** Owns the same failure-safe lifetime with an explicit policy and resource budget. */
+  private static OwnedArchive load(
+      ArchiveInput input,
+      ResourceLimits limits,
+      IoContext context,
+      DiagnosticPolicy policy,
+      ResourceBudget budget,
+      IndexLoader loader)
+      throws IOException {
     try {
       budget.reserve(0, 0, OPEN_HANDLES, 0);
       IndexSession session = new IndexSession(input, budget, context, limits, policy);
@@ -205,6 +245,18 @@ public final class OwnedArchive implements OpenArchive {
      */
     AdmittedCodec.Cost openDecodeCost(AdmittedCodec admitted);
 
+    /** Returns whether this entry has at least one whole-block raw-LZ4 payload to decode. */
+    boolean hasRawLz4Blocks();
+
+    /**
+     * Validates every whole-block raw-LZ4 span or packed DDS chunk against the codec dispatch limit
+     * before codec admission or budget reservation.
+     */
+    void checkRawDecodeSizes(IoContext context) throws ArchiveException;
+
+    /** Returns the peak per-block decode cost across every packed raw-LZ4 block of this entry. */
+    AdmittedCodec.Cost maxRawBlockDecodeCost(AdmittedCodec admitted);
+
     /** A single contiguous payload span (TES3, Versioned BSA, General BA2). */
     record Span(EntryMetadata metadata, long offset, long streamSize, PayloadCodec codec)
         implements StoredEntry {
@@ -221,6 +273,23 @@ public final class OwnedArchive implements OpenArchive {
 
       @Override
       public AdmittedCodec.Cost openDecodeCost(AdmittedCodec admitted) {
+        return admitted.decodeCost(streamSize, metadata.decodedSize());
+      }
+
+      @Override
+      public boolean hasRawLz4Blocks() {
+        return codec.decodesWholeBlocks();
+      }
+
+      @Override
+      public void checkRawDecodeSizes(IoContext context) throws ArchiveException {
+        if (codec.decodesWholeBlocks()) {
+          AdmittedCodec.checkDecodeSize(codec, streamSize, metadata.decodedSize(), context);
+        }
+      }
+
+      @Override
+      public AdmittedCodec.Cost maxRawBlockDecodeCost(AdmittedCodec admitted) {
         return admitted.decodeCost(streamSize, metadata.decodedSize());
       }
     }
@@ -258,6 +327,36 @@ public final class OwnedArchive implements OpenArchive {
         // Streaming DDS chunks use ZLIB or STORED, whose decode cost is constant across chunk
         // sizes.
         return admitted.maxDecodeCost();
+      }
+
+      @Override
+      public boolean hasRawLz4Blocks() {
+        return codec.decodesWholeBlocks()
+            && chunks.stream().anyMatch(chunk -> chunk.packedSize() != 0);
+      }
+
+      @Override
+      public void checkRawDecodeSizes(IoContext context) throws ArchiveException {
+        if (!codec.decodesWholeBlocks()) return;
+        for (EntryMetadata.DdsChunk chunk : chunks) {
+          if (chunk.packedSize() != 0) {
+            AdmittedCodec.checkDecodeSize(codec, chunk.packedSize(), chunk.unpackedSize(), context);
+          }
+        }
+      }
+
+      @Override
+      public AdmittedCodec.Cost maxRawBlockDecodeCost(AdmittedCodec admitted) {
+        long maxHeap = 0;
+        long maxNative = 0;
+        for (EntryMetadata.DdsChunk chunk : chunks) {
+          if (chunk.packedSize() != 0) {
+            AdmittedCodec.Cost cost = admitted.decodeCost(chunk.packedSize(), chunk.unpackedSize());
+            maxHeap = Math.max(maxHeap, cost.heapBytes());
+            maxNative = Math.max(maxNative, cost.nativeBytes());
+          }
+        }
+        return new AdmittedCodec.Cost(maxHeap, maxNative);
       }
     }
   }
@@ -331,7 +430,7 @@ public final class OwnedArchive implements OpenArchive {
                       payloadContext);
               Content content;
               try {
-                content = new Content(stored, credit, codec, payloadContext);
+                content = new Content(stored, credit, null, codec, payloadContext);
               } catch (Throwable failure) {
                 // Decoder creation failed before the child could adopt the reserved credits.
                 credit.close();
@@ -345,6 +444,113 @@ public final class OwnedArchive implements OpenArchive {
           }
         }
       };
+    }
+  }
+
+  /**
+   * Opens one entry for internal extraction, waiting on {@link #lifetime} when sibling cursors hold
+   * releasable decode capacity and reserving raw-LZ4 cursor and decode leases atomically to avoid
+   * two-phase deadlocks.
+   *
+   * <p>Unlike public {@link ArchiveEntry#openContent()}, this seam is package-private and driven by
+   * a {@link Checkpoint} invoked strictly outside {@link #lifetime}. If capacity is exhausted while
+   * no sibling cursor holds releasable credits, it fails immediately with {@code POLICY
+   * io.resource-capacity}.
+   *
+   * @throws IndexOutOfBoundsException if {@code ordinal} is outside {@code [0, entryCount())}
+   * @throws ClosedChannelException if the archive is closed before or while waiting
+   * @throws ClosedByInterruptException if interrupted while waiting, restoring the interrupt flag
+   *     without closing the shared archive
+   * @throws ArchiveException for decoded-size, codec-dispatch, codec-capability, decoder-creation,
+   *     or impossible-fit capacity failures
+   * @throws IOException including any {@link StopSignal} raised by {@code checkpoint}
+   */
+  EntryContent openContent(long ordinal, Checkpoint checkpoint) throws IOException {
+    Objects.requireNonNull(checkpoint, "checkpoint");
+    StoredEntry stored;
+    synchronized (lifetime) {
+      if (closed) throw new ClosedChannelException();
+      if (ordinal < 0 || ordinal >= entries.size())
+        throw new IndexOutOfBoundsException("Entry ordinal");
+      stored = entries.get(Math.toIntExact(ordinal));
+    }
+    IoContext payloadContext = contentContext(stored);
+    AdmittedCodec codec;
+    AdmittedCodec.Cost openCost;
+    AdmittedCodec.Cost rawCost;
+    try {
+      if (stored.metadata().decodedSize() > limits.maxDecodedBytes()) {
+        throw payloadContext.limit(
+            "maxDecodedBytes",
+            limits.maxDecodedBytes(),
+            Long.toString(stored.metadata().decodedSize()));
+      }
+      if (stored.hasRawLz4Blocks()) {
+        stored.checkRawDecodeSizes(payloadContext);
+        codec = admitted(stored.codec(), payloadContext);
+        openCost = new AdmittedCodec.Cost(0, 0);
+        rawCost = stored.maxRawBlockDecodeCost(codec);
+      } else {
+        codec =
+            stored.codec().decodesWholeBlocks() ? null : admitted(stored.codec(), payloadContext);
+        openCost = codec == null ? new AdmittedCodec.Cost(0, 0) : stored.openDecodeCost(codec);
+        rawCost = null;
+      }
+    } catch (ArchiveException failure) {
+      throw contentFailure(ordinal, inspection.assessment(), failure);
+    }
+
+    while (true) {
+      checkpoint.check();
+      synchronized (lifetime) {
+        if (closed) throw new ClosedChannelException();
+        long cursorHeap;
+        try {
+          cursorHeap = addHeap(OPEN_CURSOR_HEAP_BYTES, stored.decodedCopyHeap(), payloadContext);
+          if (rawCost == null) {
+            cursorHeap = addHeap(cursorHeap, openCost.heapBytes(), payloadContext);
+          }
+        } catch (ArchiveException overflow) {
+          throw contentFailure(ordinal, inspection.assessment(), overflow);
+        }
+        ResourceBudget.Lease cursorLease = null;
+        ResourceBudget.Lease rawDecodeLease = null;
+        try {
+          if (rawCost != null) {
+            cursorLease = reserve(cursorHeap, 0, payloadContext);
+            rawDecodeLease = reserve(rawCost.heapBytes(), rawCost.nativeBytes(), payloadContext);
+          } else {
+            cursorLease = reserve(cursorHeap, openCost.nativeBytes(), payloadContext);
+          }
+        } catch (ArchiveException capacity) {
+          if (cursorLease != null) cursorLease.close();
+          if (!isResourceCapacity(capacity) || children.isEmpty()) {
+            throw contentFailure(ordinal, inspection.assessment(), capacity);
+          }
+          try {
+            lifetime.wait(CREDIT_WAIT_MILLIS);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ClosedByInterruptException();
+          }
+          if (closed) throw new ClosedChannelException();
+          continue;
+        }
+        Content content;
+        try {
+          content = new Content(stored, cursorLease, rawDecodeLease, codec, payloadContext);
+        } catch (Throwable failure) {
+          if (rawDecodeLease != null) rawDecodeLease.close();
+          cursorLease.close();
+          lifetime.notifyAll();
+          if (failure instanceof ArchiveException structured) {
+            throw contentFailure(ordinal, inspection.assessment(), structured);
+          }
+          throw failure;
+        }
+        children.add(content);
+        return content;
+      }
     }
   }
 
@@ -370,6 +576,27 @@ public final class OwnedArchive implements OpenArchive {
     synchronized (lifetime) {
       return codecs.admissions();
     }
+  }
+
+  /**
+   * Sums nonnegative heap estimates against the archive's budget, relocating any signed-long
+   * overflow onto {@code location}.
+   */
+  private long addHeap(long left, long right, IoContext location) throws ArchiveException {
+    try {
+      return budget.addHeap(left, right);
+    } catch (ArchiveException capacity) {
+      throw location.relocated(capacity);
+    }
+  }
+
+  /** Returns whether {@code failure} is a retryable budget exhaustion capacity fault. */
+  private static boolean isResourceCapacity(ArchiveException failure) {
+    return failure.kind() == FailureKind.POLICY
+        && failure
+            .primaryFailure()
+            .diagnosticIdentifier()
+            .equals(Optional.of("io.resource-capacity"));
   }
 
   /**
@@ -432,7 +659,8 @@ public final class OwnedArchive implements OpenArchive {
   /**
    * Invalidates children and closes the shared handle before releasing per-mode codec state, so an
    * in-flight streaming decoder blocked in {@link #input} unblocks before its synchronized {@code
-   * close()} runs; concurrent closers observe completed cleanup.
+   * close()} runs; concurrent closers observe completed cleanup, and any parked credit waiter wakes
+   * immediately even if closing {@link #input} fails.
    */
   @Override
   public void close() throws IOException {
@@ -451,7 +679,11 @@ public final class OwnedArchive implements OpenArchive {
           }
           children.clear();
         } finally {
-          budget.close();
+          try {
+            budget.close();
+          } finally {
+            lifetime.notifyAll();
+          }
         }
       }
     }
@@ -462,6 +694,7 @@ public final class OwnedArchive implements OpenArchive {
       StoredEntry stored,
       AdmittedCodec codec,
       ResourceBudget.Lease credit,
+      ResourceBudget.Lease rawDecodeLease,
       IoContext payloadContext)
       throws ArchiveException {
     return switch (stored) {
@@ -469,44 +702,56 @@ public final class OwnedArchive implements OpenArchive {
           switch (span.codec()) {
             case STORED -> new StoredSpan(span, payloadContext);
             case ZLIB, BSA_LZ4_FRAME -> new StreamingSpan(span, codec, credit, payloadContext);
-            case LZ4_RAW -> new RawLz4Span(span, payloadContext);
+            case LZ4_RAW -> new RawLz4Span(span, codec, rawDecodeLease, payloadContext);
           };
-      case StoredEntry.Dds dds -> new Dds(dds, codec, credit, payloadContext);
+      case StoredEntry.Dds dds -> new Dds(dds, codec, credit, rawDecodeLease, payloadContext);
     };
   }
 
   /**
-   * Decodes one exact raw-LZ4 span into the heap credit owned by {@code content}. The raw codec is
-   * admitted at the archive's first raw decode and reused after; its whole-block working set is
-   * reserved under {@link #lifetime} for this call only and released on return, so a capability or
-   * capacity failure surfaces from {@code read()} at the entry and concurrent close cannot observe
-   * a closed budget.
+   * Decodes one exact raw-LZ4 span into the heap credit owned by {@code content}.
+   *
+   * <p>When {@code preReserved} is non-null (waitable extraction path), size validation, codec
+   * admission, and the whole-block decode lease were already reserved atomically at open, so this
+   * call borrows {@code preReserved} without a second budget reservation. When {@code preReserved}
+   * is null (lazy public path), the raw codec is admitted on first raw decode and its working set
+   * is reserved transiently under {@link #lifetime} for this call only.
    */
   private ByteBuffer decodeRawLz4(
       Content content,
       PayloadCodec codec,
+      AdmittedCodec preAdmitted,
+      ResourceBudget.Lease preReserved,
       long offset,
       long streamSize,
       long decodedSize,
       IoContext payloadContext)
       throws IOException {
-    AdmittedCodec.checkDecodeSize(codec, streamSize, decodedSize, payloadContext);
+    if (preReserved == null) {
+      AdmittedCodec.checkDecodeSize(codec, streamSize, decodedSize, payloadContext);
+    }
     ByteBuffer decoded = ByteBuffer.allocate(Math.toIntExact(decodedSize));
     Checkpoint interruption =
         () -> {
           if (Thread.currentThread().isInterrupted()) throw new ClosedByInterruptException();
         };
-    // Admission, then interruption, then the charge: the order the self-reserving decoder kept, so
-    // a capability failure or an interrupt still wins over capacity exhaustion.
-    AdmittedCodec raw = admitted(codec, payloadContext);
+    // On the lazy public path: admission, then interruption, then the charge, so a capability
+    // failure or an interrupt still wins over capacity exhaustion.
+    AdmittedCodec raw = preAdmitted != null ? preAdmitted : admitted(codec, payloadContext);
     interruption.check();
-    AdmittedCodec.Cost cost = raw.decodeCost(streamSize, decodedSize);
+    ResourceBudget.Lease transientLease = null;
     ResourceBudget.Lease lease;
-    synchronized (lifetime) {
-      content.requireOpenForCompletion();
-      lease = reserve(cost.heapBytes(), cost.nativeBytes(), payloadContext);
+    if (preReserved != null) {
+      lease = preReserved;
+    } else {
+      AdmittedCodec.Cost cost = raw.decodeCost(streamSize, decodedSize);
+      synchronized (lifetime) {
+        content.requireOpenForCompletion();
+        transientLease = reserve(cost.heapBytes(), cost.nativeBytes(), payloadContext);
+      }
+      lease = transientLease;
     }
-    try (lease) {
+    try {
       raw.decode(
           (relative, bytes) ->
               input.readExact(Math.addExact(offset, relative), bytes, payloadContext),
@@ -521,6 +766,13 @@ public final class OwnedArchive implements OpenArchive {
           interruption,
           lease,
           payloadContext);
+    } finally {
+      if (transientLease != null) {
+        synchronized (lifetime) {
+          transientLease.close();
+          lifetime.notifyAll();
+        }
+      }
     }
     return decoded.flip();
   }
@@ -556,19 +808,22 @@ public final class OwnedArchive implements OpenArchive {
     /**
      * Adopts reserved credits and initializes the entry's per-mode decode state.
      *
-     * @param codec the codec openContent admitted, or null for raw LZ4
+     * @param rawDecodeLease pre-reserved whole-block decode lease on the waitable path, or null on
+     *     the lazy public path
+     * @param codec the codec openContent admitted, or null for lazy raw LZ4
      * @param payloadContext the entry-scoped location for every failure from this cursor
      * @throws ArchiveException if a streaming decoder cannot be created
      */
     private Content(
         StoredEntry stored,
         ResourceBudget.Lease credit,
+        ResourceBudget.Lease rawDecodeLease,
         AdmittedCodec codec,
         IoContext payloadContext)
         throws ArchiveException {
       this.ordinal = stored.metadata().ordinal();
       this.credit = credit;
-      this.mode = openMode(stored, codec, credit, payloadContext);
+      this.mode = openMode(stored, codec, credit, rawDecodeLease, payloadContext);
     }
 
     /** Returns terminal EOF evidence when established, retaining it after any subsequent close. */
@@ -664,13 +919,16 @@ public final class OwnedArchive implements OpenArchive {
     }
 
     /**
-     * Releases this cursor alone; it never closes the shared input or creates an EOF assessment.
+     * Releases this cursor alone and wakes any extraction thread awaiting freed decode credits; it
+     * never closes the shared input or creates an EOF assessment.
      */
     @Override
     public void close() {
       synchronized (lifetime) {
+        boolean wasOpen = open;
         children.remove(this);
         release();
+        if (wasOpen) lifetime.notifyAll();
       }
     }
   }
@@ -778,11 +1036,19 @@ public final class OwnedArchive implements OpenArchive {
   /** Decodes a single raw-LZ4 span on first read and serves bounded windows from its heap copy. */
   private final class RawLz4Span implements CursorMode {
     private final StoredEntry.Span span;
+    private final AdmittedCodec preAdmitted;
     private final IoContext payloadContext;
+    private ResourceBudget.Lease rawDecodeLease;
     private ByteBuffer decoded;
 
-    private RawLz4Span(StoredEntry.Span span, IoContext payloadContext) {
+    private RawLz4Span(
+        StoredEntry.Span span,
+        AdmittedCodec preAdmitted,
+        ResourceBudget.Lease rawDecodeLease,
+        IoContext payloadContext) {
       this.span = span;
+      this.preAdmitted = preAdmitted;
+      this.rawDecodeLease = rawDecodeLease;
       this.payloadContext = payloadContext;
     }
 
@@ -795,14 +1061,33 @@ public final class OwnedArchive implements OpenArchive {
         current = decoded;
       }
       if (current == null) {
-        current =
-            decodeRawLz4(
-                content,
-                span.codec(),
-                span.offset(),
-                span.streamSize(),
-                span.metadata().decodedSize(),
-                payloadContext);
+        ResourceBudget.Lease borrowed;
+        synchronized (lifetime) {
+          content.requireOpenForCompletion();
+          borrowed = rawDecodeLease;
+        }
+        try {
+          current =
+              decodeRawLz4(
+                  content,
+                  span.codec(),
+                  preAdmitted,
+                  borrowed,
+                  span.offset(),
+                  span.streamSize(),
+                  span.metadata().decodedSize(),
+                  payloadContext);
+        } finally {
+          if (borrowed != null) {
+            synchronized (lifetime) {
+              if (rawDecodeLease != null) {
+                rawDecodeLease.close();
+                rawDecodeLease = null;
+                lifetime.notifyAll();
+              }
+            }
+          }
+        }
         synchronized (lifetime) {
           content.requireOpenForCompletion();
           decoded = current;
@@ -813,6 +1098,10 @@ public final class OwnedArchive implements OpenArchive {
 
     @Override
     public void release() {
+      if (rawDecodeLease != null) {
+        rawDecodeLease.close();
+        rawDecodeLease = null;
+      }
       decoded = null;
     }
   }
@@ -827,6 +1116,8 @@ public final class OwnedArchive implements OpenArchive {
     private final AdmittedCodec codec;
     private final ResourceBudget.Lease credit;
     private final IoContext payloadContext;
+    private final int lastPackedChunkIndex;
+    private ResourceBudget.Lease rawDecodeLease;
     private int headerPosition;
     private int chunkIndex;
     private PayloadDecoder decoder;
@@ -836,11 +1127,21 @@ public final class OwnedArchive implements OpenArchive {
         StoredEntry.Dds entry,
         AdmittedCodec codec,
         ResourceBudget.Lease credit,
+        ResourceBudget.Lease rawDecodeLease,
         IoContext payloadContext) {
       this.entry = entry;
       this.codec = codec;
       this.credit = credit;
+      this.rawDecodeLease = rawDecodeLease;
       this.payloadContext = payloadContext;
+      int lastPacked = -1;
+      if (entry.codec().decodesWholeBlocks()) {
+        List<EntryMetadata.DdsChunk> chunks = entry.chunks();
+        for (int index = 0; index < chunks.size(); index++) {
+          if (chunks.get(index).packedSize() != 0) lastPacked = index;
+        }
+      }
+      this.lastPackedChunkIndex = lastPacked;
     }
 
     @Override
@@ -880,14 +1181,35 @@ public final class OwnedArchive implements OpenArchive {
         current = decodedRawLz4;
       }
       if (current == null) {
-        current =
-            decodeRawLz4(
-                content,
-                entry.codec(),
-                chunk.payloadOffset(),
-                chunk.packedSize(),
-                chunk.unpackedSize(),
-                payloadContext);
+        ResourceBudget.Lease borrowed;
+        boolean releaseAfterDecode;
+        synchronized (lifetime) {
+          content.requireOpenForCompletion();
+          borrowed = rawDecodeLease;
+          releaseAfterDecode = borrowed != null && chunkIndex == lastPackedChunkIndex;
+        }
+        try {
+          current =
+              decodeRawLz4(
+                  content,
+                  entry.codec(),
+                  codec,
+                  borrowed,
+                  chunk.payloadOffset(),
+                  chunk.packedSize(),
+                  chunk.unpackedSize(),
+                  payloadContext);
+        } finally {
+          if (releaseAfterDecode) {
+            synchronized (lifetime) {
+              if (rawDecodeLease != null) {
+                rawDecodeLease.close();
+                rawDecodeLease = null;
+                lifetime.notifyAll();
+              }
+            }
+          }
+        }
         synchronized (lifetime) {
           content.requireOpenForCompletion();
           decodedRawLz4 = current;
@@ -942,6 +1264,10 @@ public final class OwnedArchive implements OpenArchive {
       if (decoder != null) {
         decoder.close();
         decoder = null;
+      }
+      if (rawDecodeLease != null) {
+        rawDecodeLease.close();
+        rawDecodeLease = null;
       }
       decodedRawLz4 = null;
     }
