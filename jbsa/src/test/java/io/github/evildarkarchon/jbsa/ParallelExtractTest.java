@@ -175,24 +175,19 @@ final class ParallelExtractTest {
     BethesdaArchives.standard()
         .pack(withOptions(standard, PackOptions.Compression.ZLIB, 4), OperationControl.standard());
 
-    int peakConcurrentDecoders = assertSequentialParallelEquivalence(archive, "zlib", 4, true);
-    if (Runtime.getRuntime().availableProcessors() >= 2) {
-      assertTrue(
-          peakConcurrentDecoders >= 2,
-          "expected >= 2 concurrent zlib decoders, observed " + peakConcurrentDecoders);
-    }
+    assertConcurrentParallelEquivalence(archive, "zlib", 4);
   }
 
   /**
    * Parallel SSE BSA 0x69 LZ4 frame extraction with more than 3 workers exceeds OwnedArchive's
-   * native decode ceiling (~32 MiB), exercising credit contention and wakeup while matching
-   * sequential extraction identically.
+   * native decode ceiling (~32 MiB), exercising credit contention and wakeup while decoding
+   * concurrently and matching sequential extraction identically.
    */
   @Test
   void parallelBsaLz4FrameExtractionExceedsNativeCeilingAndMatchesSequential() throws Exception {
     List<PackSource> sources = new ArrayList<>();
-    for (int index = 0; index < 8; index++) {
-      byte[] payload = fastCompressible(64 * 1024, "bsa-lz4-" + index + "-");
+    for (int index = 0; index < 12; index++) {
+      byte[] payload = variedCompressible(2 * 1024 * 1024, index + 100);
       sources.add(
           new PackSource.GeneratedEntry(
               "meshes/entry" + index + ".bin",
@@ -213,19 +208,20 @@ final class ParallelExtractTest {
             withOptions(standard, PackOptions.Compression.LZ4_FRAME, 4),
             OperationControl.standard());
 
-    assertSequentialParallelEquivalence(archive, "bsa-lz4-frame", 6, false);
+    assertConcurrentParallelEquivalence(archive, "bsa-lz4-frame", 6);
   }
 
   /**
-   * Parallel Starfield General raw-LZ4 extraction matches sequential extraction across both small
-   * concurrent entries and large entries whose raw decode costs contend for native capacity.
+   * Parallel Starfield General raw-LZ4 extraction decodes concurrently and matches sequential
+   * extraction across both small entries and large entries whose raw decode costs contend for
+   * native capacity.
    */
   @Test
   void parallelStarfieldGeneralRawLz4ExtractionMatchesSequential() throws Exception {
     // 1. Small entries that fit concurrently under OwnedArchive's budget.
     List<PackSource> smallSources = new ArrayList<>();
-    for (int index = 0; index < 8; index++) {
-      byte[] payload = fastCompressible(64 * 1024, "sf-s-" + index + ":");
+    for (int index = 0; index < 24; index++) {
+      byte[] payload = fastCompressible(512 * 1024, "sf-s-" + index + ":");
       smallSources.add(
           new PackSource.GeneratedEntry(
               "Data/Small" + index + ".bin",
@@ -245,11 +241,12 @@ final class ParallelExtractTest {
         .pack(
             withOptions(smallBase, PackOptions.Compression.LZ4_RAW, 4),
             OperationControl.standard());
-    assertSequentialParallelEquivalence(smallArchive, "sf-general-small", 4, false);
+    assertConcurrentParallelEquivalence(smallArchive, "sf-general-small", 4);
 
-    // 2. Large 12 MiB entries: 4 workers exceed the ~32 MiB native ceiling and coordinate cleanly.
+    // 2. Large 12 MiB entries: 4 workers exceed the ~32 MiB native ceiling (2 fit concurrently
+    // while 2 contend) and coordinate cleanly across multiple waves.
     List<PackSource> largeSources = new ArrayList<>();
-    for (int index = 0; index < 4; index++) {
+    for (int index = 0; index < 6; index++) {
       byte[] payload = fastCompressible(12 * 1024 * 1024, "sf-l-" + index + ":");
       largeSources.add(
           new PackSource.GeneratedEntry(
@@ -270,19 +267,21 @@ final class ParallelExtractTest {
         .pack(
             withOptions(largeBase, PackOptions.Compression.LZ4_RAW, 1),
             OperationControl.standard());
-    assertSequentialParallelEquivalence(largeArchive, "sf-general-large", 4, false);
+    assertConcurrentParallelEquivalence(largeArchive, "sf-general-large", 4);
   }
 
   /**
-   * Parallel Starfield DX10 DDS raw-LZ4 extraction matches sequential extraction across both small
-   * concurrent textures and large multi-mip textures that contend for decode capacity.
+   * Parallel Starfield DX10 DDS raw-LZ4 extraction decodes concurrently and matches sequential
+   * extraction across both small textures and large multi-mip textures that contend for decode
+   * capacity.
    */
   @Test
   void parallelStarfieldDdsRawLz4ExtractionMatchesSequential() throws Exception {
-    // 1. Small parallel raw-LZ4 DDS textures.
+    // 1. Small parallel raw-LZ4 DDS textures (512x512 2-mip BC1 = 160 KiB each).
     List<PackSource> smallSources = new ArrayList<>();
-    for (int index = 0; index < 8; index++) {
-      byte[] dds = distinctBc1(64, 64, 1, 2048, index);
+    int smallPayload = (512 / 4) * (512 / 4) * 8 + (256 / 4) * (256 / 4) * 8;
+    for (int index = 0; index < 24; index++) {
+      byte[] dds = distinctBc1(512, 512, 2, smallPayload, index);
       smallSources.add(
           new PackSource.GeneratedEntry(
               "Textures/Small" + index + ".dds",
@@ -302,13 +301,13 @@ final class ParallelExtractTest {
         .pack(
             withOptions(smallBase, PackOptions.Compression.LZ4_RAW, 4),
             OperationControl.standard());
-    assertSequentialParallelEquivalence(smallArchive, "sf-dds-small", 4, false);
+    assertConcurrentParallelEquivalence(smallArchive, "sf-dds-small", 4);
 
     // 2. Large 4096x4096 2-mip BC1 textures (8 MiB + 2 MiB chunks): 5 workers contend on the
-    // ~32 MiB native ceiling across multi-chunk DDS entries.
+    // ~32 MiB native ceiling across multi-chunk DDS entries while up to 3 decode concurrently.
     List<PackSource> largeSources = new ArrayList<>();
     int largePayload = (4096 / 4) * (4096 / 4) * 8 + (2048 / 4) * (2048 / 4) * 8;
-    for (int index = 0; index < 5; index++) {
+    for (int index = 0; index < 6; index++) {
       byte[] dds = distinctBc1(4096, 4096, 2, largePayload, index);
       largeSources.add(
           new PackSource.GeneratedEntry(
@@ -329,7 +328,7 @@ final class ParallelExtractTest {
         .pack(
             withOptions(largeBase, PackOptions.Compression.LZ4_RAW, 1),
             OperationControl.standard());
-    assertSequentialParallelEquivalence(largeArchive, "sf-dds-large", 5, false);
+    assertConcurrentParallelEquivalence(largeArchive, "sf-dds-large", 5);
   }
 
   /** Cancellation while a worker is active drains it and removes private staging before return. */
@@ -853,10 +852,11 @@ final class ParallelExtractTest {
   /**
    * Verifies that parallel extraction with {@code workers} produces identical bytes, Archive
    * Assessment, Validation Extent, Conformance Diagnostics, ProgressSnapshots, and Artifacts as
-   * sequential extraction, optionally sampling peak concurrent workers inside {@code Content.read}.
+   * sequential extraction, while observing real concurrent decoding ({@code >= 2} workers inside
+   * {@code OwnedArchive$Content.read}) on multi-core hosts.
    */
-  private int assertSequentialParallelEquivalence(
-      Path archive, String label, int workers, boolean sampleConcurrency) throws Exception {
+  private void assertConcurrentParallelEquivalence(Path archive, String label, int workers)
+      throws Exception {
     Path sequential = directory.resolve(label + "-sequential");
     Path parallel = directory.resolve(label + "-parallel");
     List<ProgressSnapshot> oneProgress = new ArrayList<>();
@@ -869,20 +869,18 @@ final class ParallelExtractTest {
                 new OperationControl(oneProgress::add, () -> false));
 
     AtomicInteger peakConcurrent = new AtomicInteger();
-    AtomicBoolean sampling = new AtomicBoolean(sampleConcurrency);
+    AtomicBoolean sampling = new AtomicBoolean(true);
     Thread sampler =
-        sampleConcurrency
-            ? Thread.ofPlatform()
-                .daemon(true)
-                .start(
-                    () -> {
-                      while (sampling.get()) {
-                        int active = activeContentReaders();
-                        peakConcurrent.accumulateAndGet(active, Math::max);
-                        Thread.onSpinWait();
-                      }
-                    })
-            : null;
+        Thread.ofPlatform()
+            .daemon(true)
+            .start(
+                () -> {
+                  while (sampling.get()) {
+                    int active = activeContentReaders();
+                    peakConcurrent.accumulateAndGet(active, Math::max);
+                    Thread.onSpinWait();
+                  }
+                });
     OperationReport multi;
     try {
       multi =
@@ -892,14 +890,12 @@ final class ParallelExtractTest {
                   new OperationControl(
                       snapshot -> {
                         parallelProgress.add(snapshot);
-                        if (sampleConcurrency) {
-                          peakConcurrent.accumulateAndGet(activeContentReaders(), Math::max);
-                        }
+                        peakConcurrent.accumulateAndGet(activeContentReaders(), Math::max);
                       },
                       () -> false));
     } finally {
       sampling.set(false);
-      if (sampler != null) sampler.join(5000);
+      sampler.join(5000);
     }
 
     List<EntryMetadata> entries = BethesdaArchives.standard().inspect(archive).entries();
@@ -918,7 +914,11 @@ final class ParallelExtractTest {
     assertEquals(one.diagnostics(), multi.diagnostics());
     assertEquals(oneProgress, parallelProgress);
     assertEquals(relative(sequential, one.artifacts()), relative(parallel, multi.artifacts()));
-    return peakConcurrent.get();
+    if (Runtime.getRuntime().availableProcessors() >= 2) {
+      assertTrue(
+          peakConcurrent.get() >= 2,
+          "expected >= 2 concurrent " + label + " decoders, observed " + peakConcurrent.get());
+    }
   }
 
   /** Counts named extraction workers actively reading decoded content past admission. */

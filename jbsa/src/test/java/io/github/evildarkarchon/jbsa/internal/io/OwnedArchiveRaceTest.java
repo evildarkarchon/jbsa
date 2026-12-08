@@ -15,11 +15,19 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.zip.Deflater;
 import org.junit.jupiter.api.Test;
 
 /** Barrier-controlled lifetime evidence, without sleeps or format-parser claims. */
 final class OwnedArchiveRaceTest {
+  /**
+   * Long timed wait used by immediate-wakeup tests so a missing {@code notifyAll()} cannot pass via
+   * short poll timeouts.
+   */
+  private static final long IMMEDIATE_WAKEUP_WAIT_MILLIS = 10_000L;
+
+  /** Tight join bound paired with {@link #IMMEDIATE_WAKEUP_WAIT_MILLIS}. */
+  private static final long IMMEDIATE_WAKEUP_JOIN_MILLIS = 2_000L;
+
   /** A failed eager open retains owned-handle cleanup as structured secondary evidence. */
   @Test
   void indexFailureRetainsStructuredCleanup() throws Exception {
@@ -113,7 +121,8 @@ final class OwnedArchiveRaceTest {
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2})
   void parentCloseWinsInFlightStreamingRawAndDdsReads(int completion) throws Exception {
-    byte[] zlibBytes = deflate("hello".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    byte[] zlibBytes =
+        OwnedArchiveTest.deflate("hello".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     byte[] rawBytes = HexFormat.of().parseHex("5068656c6c6f");
     byte[] storedBytes = {41, 42};
     byte[] ddsHeader = {68, 68, 83, 32};
@@ -123,10 +132,14 @@ final class OwnedArchiveRaceTest {
         zlibBytes,
         completion,
         false,
+        false,
         session -> {
           session.declareEntries(1);
           session.add(
-              metadata(0, "zlib.bin", 5, zlibBytes.length), 0, zlibBytes.length, PayloadCodec.ZLIB);
+              OwnedArchiveTest.syntheticMeta(0, "zlib.bin", 5, zlibBytes.length),
+              0,
+              zlibBytes.length,
+              PayloadCodec.ZLIB);
         });
 
     // 2. RawLz4Span
@@ -134,49 +147,58 @@ final class OwnedArchiveRaceTest {
         rawBytes,
         completion,
         false,
+        false,
         session -> {
           session.declareEntries(1);
           session.add(
-              metadata(0, "raw.bin", 5, rawBytes.length), 0, rawBytes.length, PayloadCodec.LZ4_RAW);
+              OwnedArchiveTest.syntheticMeta(0, "raw.bin", 5, rawBytes.length),
+              0,
+              rawBytes.length,
+              PayloadCodec.LZ4_RAW);
         });
 
-    // 3. Dds with a packed ZLIB chunk
+    // 3. DdsCursor with a packed ZLIB chunk
     assertParentCloseWinsMode(
         zlibBytes,
         completion,
         true,
+        false,
         session -> {
           session.declareEntries(1);
           session.addDds(
-              metadata(0, "zlib.dds", ddsHeader.length + 5L, zlibBytes.length),
+              OwnedArchiveTest.syntheticMeta(
+                  0, "zlib.dds", ddsHeader.length + 5L, zlibBytes.length),
               ddsHeader,
               List.of(new EntryMetadata.DdsChunk(0, zlibBytes.length, 5, 0, 0, 0)),
               PayloadCodec.ZLIB);
         });
 
-    // 4. Dds with a packed raw-LZ4 chunk
+    // 4. DdsCursor with a packed raw-LZ4 chunk
     assertParentCloseWinsMode(
         rawBytes,
         completion,
         true,
+        false,
         session -> {
           session.declareEntries(1);
           session.addDds(
-              metadata(0, "raw.dds", ddsHeader.length + 5L, rawBytes.length),
+              OwnedArchiveTest.syntheticMeta(0, "raw.dds", ddsHeader.length + 5L, rawBytes.length),
               ddsHeader,
               List.of(new EntryMetadata.DdsChunk(0, rawBytes.length, 5, 0, 0, 0)),
               PayloadCodec.LZ4_RAW);
         });
 
-    // 5. Dds with two stored chunks (chunk 0 completes just as parent closes)
+    // 5. DdsCursor with two stored chunks (chunk 0 completes just as parent closes)
     assertParentCloseWinsMode(
         storedBytes,
         completion,
         true,
+        false,
         session -> {
           session.declareEntries(1);
           session.addDds(
-              metadata(0, "stored.dds", ddsHeader.length + 2L, storedBytes.length),
+              OwnedArchiveTest.syntheticMeta(
+                  0, "stored.dds", ddsHeader.length + 2L, storedBytes.length),
               ddsHeader,
               List.of(
                   new EntryMetadata.DdsChunk(0, 0, 1, 0, 0, 0),
@@ -187,14 +209,19 @@ final class OwnedArchiveRaceTest {
 
   /** Drives one mode into a blocked channel read, closes the parent archive, and checks races. */
   private static void assertParentCloseWinsMode(
-      byte[] payload, int completion, boolean drainDdsHeader, IndexPopulator populator)
+      byte[] payload,
+      int completion,
+      boolean drainDdsHeader,
+      boolean waitable,
+      IndexPopulator populator)
       throws Exception {
     ControlledChannel channel = new ControlledChannel(payload);
     channel.block = true;
     channel.completion = completion;
-    OpenArchive parent = open(channel, populator);
+    OwnedArchive parent = open(channel, populator);
     try {
-      EntryContent child = parent.entry(0).openContent();
+      EntryContent child =
+          waitable ? parent.openContent(0, () -> {}) : parent.entry(0).openContent();
       if (drainDdsHeader) {
         assertEquals(4, child.read(ByteBuffer.allocate(4)));
       }
@@ -306,6 +333,54 @@ final class OwnedArchiveRaceTest {
   }
 
   /**
+   * Concurrent waitable admission (including raw-LZ4 dispatch validation and codec admission) and
+   * parent close share one linearization point under {@code lifetime}.
+   */
+  @Test
+  void waitableOpeningAndClosingShareOneLinearizationPoint() throws Exception {
+    byte[] rawBytes = HexFormat.of().parseHex("5068656c6c6f");
+    for (int iteration = 0; iteration < 50; iteration++) {
+      ControlledChannel channel = new ControlledChannel(rawBytes);
+      OwnedArchive parent =
+          open(
+              channel,
+              session -> {
+                session.declareEntries(1);
+                session.add(
+                    OwnedArchiveTest.syntheticMeta(0, "raw.bin", 5, rawBytes.length),
+                    0,
+                    rawBytes.length,
+                    PayloadCodec.LZ4_RAW);
+              });
+      try {
+        CyclicBarrier start = new CyclicBarrier(2);
+        AtomicReference<EntryContent> child = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread opener =
+            new Thread(
+                () -> {
+                  try {
+                    start.await(5, TimeUnit.SECONDS);
+                    child.set(parent.openContent(0, () -> {}));
+                  } catch (Throwable cause) {
+                    failure.set(cause);
+                  }
+                });
+        opener.start();
+        start.await(5, TimeUnit.SECONDS);
+        parent.close();
+        opener.join(5000);
+        assertFalse(opener.isAlive());
+        if (failure.get() != null) assertInstanceOf(ClosedChannelException.class, failure.get());
+        else assertFalse(child.get().isOpen());
+        assertEquals(1, channel.closes);
+      } finally {
+        parent.close();
+      }
+    }
+  }
+
+  /**
    * Waitable {@link OwnedArchive#openContent(long,
    * io.github.evildarkarchon.jbsa.internal.codec.Checkpoint)} parks while a sibling holds the
    * archive's decode capacity and wakes immediately when that sibling closes.
@@ -313,7 +388,7 @@ final class OwnedArchiveRaceTest {
   @Test
   void creditWaitWakesImmediatelyOnChildClose() throws Exception {
     byte[] plain = "hello".getBytes(StandardCharsets.US_ASCII);
-    byte[] packed = deflate(plain);
+    byte[] packed = OwnedArchiveTest.deflate(plain);
     ControlledChannel channel = new ControlledChannel(packed);
     IoContext context = IoContext.source(Path.of("zlib-wait.bin"), Operation.OPEN);
     // Native ceiling admits one ZLIB decoder (65,536 bytes) and forces the second to wait.
@@ -324,15 +399,16 @@ final class OwnedArchiveRaceTest {
             channel,
             context,
             budget,
+            IMMEDIATE_WAKEUP_WAIT_MILLIS,
             session -> {
               session.declareEntries(2);
               session.add(
-                  metadata(0, "a.bin", plain.length, packed.length),
+                  OwnedArchiveTest.syntheticMeta(0, "a.bin", plain.length, packed.length),
                   0,
                   packed.length,
                   PayloadCodec.ZLIB);
               session.add(
-                  metadata(1, "b.bin", plain.length, packed.length),
+                  OwnedArchiveTest.syntheticMeta(1, "b.bin", plain.length, packed.length),
                   0,
                   packed.length,
                   PayloadCodec.ZLIB);
@@ -357,8 +433,8 @@ final class OwnedArchiveRaceTest {
         assertNull(second.get());
         assertNull(failure.get());
         first.close();
-        waiter.join(5000);
-        assertFalse(waiter.isAlive());
+        waiter.join(IMMEDIATE_WAKEUP_JOIN_MILLIS);
+        assertFalse(waiter.isAlive(), "Content.close() must notify parked waiters immediately");
         assertNull(failure.get());
         try (EntryContent opened = second.get()) {
           assertNotNull(opened);
@@ -398,15 +474,16 @@ final class OwnedArchiveRaceTest {
             new ControlledChannel(backing),
             spanContext,
             spanBudget,
+            IMMEDIATE_WAKEUP_WAIT_MILLIS,
             session -> {
               session.declareEntries(2);
               session.add(
-                  metadata(0, "a.bin", 5, rawHello.length),
+                  OwnedArchiveTest.syntheticMeta(0, "a.bin", 5, rawHello.length),
                   0,
                   rawHello.length,
                   PayloadCodec.LZ4_RAW);
               session.add(
-                  metadata(1, "b.bin", 5, rawHello.length),
+                  OwnedArchiveTest.syntheticMeta(1, "b.bin", 5, rawHello.length),
                   0,
                   rawHello.length,
                   PayloadCodec.LZ4_RAW);
@@ -435,8 +512,10 @@ final class OwnedArchiveRaceTest {
         assertEquals(1, first.read(oneByte));
         assertEquals('h', oneByte.get(0));
 
-        waiter.join(5000);
-        assertFalse(waiter.isAlive());
+        waiter.join(IMMEDIATE_WAKEUP_JOIN_MILLIS);
+        assertFalse(
+            waiter.isAlive(),
+            "RawLz4Span early decode-lease release must notify parked waiters immediately");
         assertNull(failure.get());
         assertTrue(first.isOpen(), "sibling must stay open after releasing its raw-decode lease");
         try (EntryContent opened = second.get()) {
@@ -466,15 +545,18 @@ final class OwnedArchiveRaceTest {
             new ControlledChannel(backing),
             ddsContext,
             ddsBudget,
+            IMMEDIATE_WAKEUP_WAIT_MILLIS,
             session -> {
               session.declareEntries(2);
               session.addDds(
-                  metadata(0, "a.dds", ddsDecoded, rawHello.length * 2L + storedTail.length),
+                  OwnedArchiveTest.syntheticMeta(
+                      0, "a.dds", ddsDecoded, rawHello.length * 2L + storedTail.length),
                   ddsHeader,
                   chunks,
                   PayloadCodec.LZ4_RAW);
               session.addDds(
-                  metadata(1, "b.dds", ddsDecoded, rawHello.length * 2L + storedTail.length),
+                  OwnedArchiveTest.syntheticMeta(
+                      1, "b.dds", ddsDecoded, rawHello.length * 2L + storedTail.length),
                   ddsHeader,
                   chunks,
                   PayloadCodec.LZ4_RAW);
@@ -504,20 +586,22 @@ final class OwnedArchiveRaceTest {
         assertTrue(checkpointEntered.await(5, TimeUnit.SECONDS));
         awaitTimedWaiting(waiter);
 
-        // Drain header (4 bytes) and first packed chunk (5 bytes): waiter must still be waiting.
+        // Drain header (4 bytes) and first packed chunk (5 bytes): raw-decode lease (>= 4096 heap)
+        // must remain held so neither the budget nor the parked waiter is released yet.
         ByteBuffer headerAndChunk0 = ByteBuffer.allocate(9);
         while (headerAndChunk0.hasRemaining()) {
           assertTrue(first.read(headerAndChunk0) > 0);
         }
         assertArrayEquals("DDS hello".getBytes(StandardCharsets.US_ASCII), headerAndChunk0.array());
-        int checksBeforeLastChunk = waiterChecks.get();
-        // Wait for one timed-wait poll cycle to prove the raw-decode lease was not released early.
-        long pollDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        while (waiterChecks.get() <= checksBeforeLastChunk && System.nanoTime() < pollDeadline) {
-          Thread.onSpinWait();
-        }
-        assertTrue(
-            waiter.isAlive(), "raw-decode lease must remain held until the last packed chunk");
+        assertThrows(
+            ArchiveException.class,
+            () -> {
+              try (ResourceBudget.Lease probe = ddsBudget.reserve(2000, 0, 0, 0)) {
+                fail("raw-decode lease was released before the last packed chunk: " + probe);
+              }
+            });
+        assertEquals(1, waiterChecks.get(), "chunk 0 must not wake the parked waiter");
+        assertEquals(Thread.State.TIMED_WAITING, waiter.getState());
         assertNull(second.get());
 
         // Reading 1 byte of chunk 1 decodes the last packed chunk and wakes the waiter early while
@@ -526,8 +610,10 @@ final class OwnedArchiveRaceTest {
         assertEquals(1, first.read(chunk1FirstByte));
         assertEquals('h', chunk1FirstByte.get(0));
 
-        waiter.join(5000);
-        assertFalse(waiter.isAlive());
+        waiter.join(IMMEDIATE_WAKEUP_JOIN_MILLIS);
+        assertFalse(
+            waiter.isAlive(),
+            "DdsCursor early decode-lease release must notify parked waiters immediately");
         assertNull(failure.get());
         assertTrue(first.isOpen());
         try (EntryContent opened = second.get()) {
@@ -552,7 +638,7 @@ final class OwnedArchiveRaceTest {
   void cooperativeCancellationDuringCreditWaitPropagatesStopSignalOutsideLifetime()
       throws Exception {
     byte[] plain = "hello".getBytes(StandardCharsets.US_ASCII);
-    byte[] packed = deflate(plain);
+    byte[] packed = OwnedArchiveTest.deflate(plain);
     for (boolean workerStop : new boolean[] {true, false}) {
       ControlledChannel channel = new ControlledChannel(packed);
       IoContext context = IoContext.source(Path.of("cancel-wait.bin"), Operation.OPEN);
@@ -566,12 +652,12 @@ final class OwnedArchiveRaceTest {
               session -> {
                 session.declareEntries(2);
                 session.add(
-                    metadata(0, "a.bin", plain.length, packed.length),
+                    OwnedArchiveTest.syntheticMeta(0, "a.bin", plain.length, packed.length),
                     0,
                     packed.length,
                     PayloadCodec.ZLIB);
                 session.add(
-                    metadata(1, "b.bin", plain.length, packed.length),
+                    OwnedArchiveTest.syntheticMeta(1, "b.bin", plain.length, packed.length),
                     0,
                     packed.length,
                     PayloadCodec.ZLIB);
@@ -642,7 +728,7 @@ final class OwnedArchiveRaceTest {
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
   void parentCloseWakesParkedWaiterWithClosedChannelException(boolean failClose) throws Exception {
     byte[] plain = "hello".getBytes(StandardCharsets.US_ASCII);
-    byte[] packed = deflate(plain);
+    byte[] packed = OwnedArchiveTest.deflate(plain);
     ControlledChannel channel = new ControlledChannel(packed);
     channel.failClose = failClose;
     IoContext context = IoContext.source(Path.of("close-wait.bin"), Operation.OPEN);
@@ -653,15 +739,16 @@ final class OwnedArchiveRaceTest {
             channel,
             context,
             budget,
+            IMMEDIATE_WAKEUP_WAIT_MILLIS,
             session -> {
               session.declareEntries(2);
               session.add(
-                  metadata(0, "a.bin", plain.length, packed.length),
+                  OwnedArchiveTest.syntheticMeta(0, "a.bin", plain.length, packed.length),
                   0,
                   packed.length,
                   PayloadCodec.ZLIB);
               session.add(
-                  metadata(1, "b.bin", plain.length, packed.length),
+                  OwnedArchiveTest.syntheticMeta(1, "b.bin", plain.length, packed.length),
                   0,
                   packed.length,
                   PayloadCodec.ZLIB);
@@ -687,8 +774,8 @@ final class OwnedArchiveRaceTest {
       } else {
         archive.close();
       }
-      waiter.join(5000);
-      assertFalse(waiter.isAlive());
+      waiter.join(IMMEDIATE_WAKEUP_JOIN_MILLIS);
+      assertFalse(waiter.isAlive(), "OwnedArchive.close() must notify parked waiters immediately");
       assertInstanceOf(ClosedChannelException.class, waiterFailure.get());
       assertFalse(first.isOpen());
       assertEquals(1, channel.closes);
@@ -710,7 +797,7 @@ final class OwnedArchiveRaceTest {
   @Test
   void waitInterruptionRestoresFlagWithoutClosingArchiveOrSiblings() throws Exception {
     byte[] plain = "hello".getBytes(StandardCharsets.US_ASCII);
-    byte[] packed = deflate(plain);
+    byte[] packed = OwnedArchiveTest.deflate(plain);
     ControlledChannel channel = new ControlledChannel(packed);
     IoContext context = IoContext.source(Path.of("interrupt-wait.bin"), Operation.OPEN);
     ResourceBudget budget =
@@ -723,12 +810,12 @@ final class OwnedArchiveRaceTest {
             session -> {
               session.declareEntries(2);
               session.add(
-                  metadata(0, "a.bin", plain.length, packed.length),
+                  OwnedArchiveTest.syntheticMeta(0, "a.bin", plain.length, packed.length),
                   0,
                   packed.length,
                   PayloadCodec.ZLIB);
               session.add(
-                  metadata(1, "b.bin", plain.length, packed.length),
+                  OwnedArchiveTest.syntheticMeta(1, "b.bin", plain.length, packed.length),
                   0,
                   packed.length,
                   PayloadCodec.ZLIB);
@@ -783,71 +870,33 @@ final class OwnedArchiveRaceTest {
     byte[] rawBytes = HexFormat.of().parseHex("5068656c6c6f");
     byte[] ddsHeader = {68, 68, 83, 32};
 
-    assertParentCloseWinsWaitableMode(
+    assertParentCloseWinsMode(
         rawBytes,
         completion,
         false,
+        true,
         session -> {
           session.declareEntries(1);
           session.add(
-              metadata(0, "raw.bin", 5, rawBytes.length), 0, rawBytes.length, PayloadCodec.LZ4_RAW);
+              OwnedArchiveTest.syntheticMeta(0, "raw.bin", 5, rawBytes.length),
+              0,
+              rawBytes.length,
+              PayloadCodec.LZ4_RAW);
         });
 
-    assertParentCloseWinsWaitableMode(
+    assertParentCloseWinsMode(
         rawBytes,
         completion,
+        true,
         true,
         session -> {
           session.declareEntries(1);
           session.addDds(
-              metadata(0, "raw.dds", ddsHeader.length + 5L, rawBytes.length),
+              OwnedArchiveTest.syntheticMeta(0, "raw.dds", ddsHeader.length + 5L, rawBytes.length),
               ddsHeader,
               List.of(new EntryMetadata.DdsChunk(0, rawBytes.length, 5, 0, 0, 0)),
               PayloadCodec.LZ4_RAW);
         });
-  }
-
-  /** Drives a waitable cursor into a blocked channel read, closes parent, and checks races. */
-  private static void assertParentCloseWinsWaitableMode(
-      byte[] payload, int completion, boolean drainDdsHeader, IndexPopulator populator)
-      throws Exception {
-    ControlledChannel channel = new ControlledChannel(payload);
-    channel.block = true;
-    channel.completion = completion;
-    IoContext context = IoContext.source(Path.of("waitable-close.bin"), Operation.OPEN);
-    OwnedArchive parent =
-        openWithBudget(
-            channel, context, new ResourceBudget(ResourceLimits.standard(), context), populator);
-    try {
-      EntryContent child = parent.openContent(0, () -> {});
-      if (drainDdsHeader) {
-        assertEquals(4, child.read(ByteBuffer.allocate(4)));
-      }
-      AtomicReference<Throwable> failure = new AtomicReference<>();
-      Thread reader =
-          new Thread(
-              () -> {
-                try {
-                  while (child.read(ByteBuffer.allocate(16)) >= 0) {}
-                } catch (Throwable cause) {
-                  failure.set(cause);
-                }
-              });
-      reader.start();
-      try {
-        assertTrue(channel.entered.await(5, TimeUnit.SECONDS));
-        parent.close();
-      } finally {
-        channel.release.countDown();
-      }
-      reader.join(5000);
-      assertFalse(reader.isAlive());
-      assertInstanceOf(AsynchronousCloseException.class, failure.get());
-      assertFalse(child.isOpen());
-      assertEquals(1, channel.closes);
-    } finally {
-      parent.close();
-    }
   }
 
   /** Supplies a structural index directly to the unexported constructor seam. */
@@ -856,12 +905,12 @@ final class OwnedArchiveRaceTest {
         channel,
         session -> {
           session.declareEntries(1);
-          session.add(metadata(0, "a", 2, 2), 0, 2, PayloadCodec.STORED);
+          session.add(OwnedArchiveTest.syntheticMeta(0, "a", 2, 2), 0, 2, PayloadCodec.STORED);
         });
   }
 
   /** Supplies a custom single-entry index backed by {@code channel}. */
-  private static OpenArchive open(ControlledChannel channel, IndexPopulator populator)
+  private static OwnedArchive open(ControlledChannel channel, IndexPopulator populator)
       throws Exception {
     IoContext context = IoContext.source(Path.of("synthetic.bin"), Operation.OPEN);
     return openWithBudget(
@@ -872,6 +921,36 @@ final class OwnedArchiveRaceTest {
   private static OwnedArchive openWithBudget(
       ControlledChannel channel, IoContext context, ResourceBudget budget, IndexPopulator populator)
       throws Exception {
+    return OwnedArchive.load(
+        new ArchiveInput(channel, context),
+        ResourceLimits.standard(),
+        context,
+        budget,
+        syntheticLoader(populator));
+  }
+
+  /**
+   * Supplies a custom index backed by {@code channel}, an explicit {@link ResourceBudget}, and a
+   * custom credit-wait poll interval.
+   */
+  private static OwnedArchive openWithBudget(
+      ControlledChannel channel,
+      IoContext context,
+      ResourceBudget budget,
+      long creditWaitMillis,
+      IndexPopulator populator)
+      throws Exception {
+    return OwnedArchive.load(
+        new ArchiveInput(channel, context),
+        ResourceLimits.standard(),
+        context,
+        budget,
+        creditWaitMillis,
+        syntheticLoader(populator));
+  }
+
+  /** Wraps an {@link IndexPopulator} in a conforming TES3 structural inspection loader. */
+  private static OwnedArchive.IndexLoader syntheticLoader(IndexPopulator populator) {
     ArchiveDetection detection =
         new ArchiveDetection(
             DetectionStatus.SUPPORTED_FAMILY,
@@ -880,19 +959,14 @@ final class OwnedArchiveRaceTest {
             Optional.empty(),
             Optional.empty(),
             OptionalLong.empty());
-    return OwnedArchive.load(
-        new ArchiveInput(channel, context),
-        ResourceLimits.standard(),
-        context,
-        budget,
-        session -> {
-          populator.populate(session);
-          return new ArchiveInspection(
-              detection,
-              new ArchiveMetadata.Tes3(session.entries().size(), 0, 0),
-              new ArchiveAssessment(
-                  ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of()));
-        });
+    return session -> {
+      populator.populate(session);
+      return new ArchiveInspection(
+          detection,
+          new ArchiveMetadata.Tes3(session.entries().size(), 0, 0),
+          new ArchiveAssessment(
+              ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of()));
+    };
   }
 
   /** Waits without sleeping until {@code thread} parks inside {@code Object.wait(long)}. */
@@ -920,34 +994,6 @@ final class OwnedArchiveRaceTest {
   @FunctionalInterface
   private interface IndexPopulator {
     void populate(IndexSession session) throws IOException;
-  }
-
-  /** Builds synthetic entry metadata for race fixtures. */
-  private static EntryMetadata metadata(long ordinal, String name, long decoded, long stored) {
-    return new EntryMetadata(
-        ArchiveFamily.TES3_BSA,
-        ArchiveEncoding.tes3(),
-        ordinal,
-        name,
-        Optional.empty(),
-        Map.of(),
-        decoded,
-        stored,
-        new EntryMetadata.Tes3(0, 0, 0, 0));
-  }
-
-  /** Compresses bytes with standard zlib framing for streaming-decoder race fixtures. */
-  private static byte[] deflate(byte[] input) {
-    Deflater deflater = new Deflater();
-    try {
-      deflater.setInput(input);
-      deflater.finish();
-      byte[] buffer = new byte[Math.max(64, input.length * 2)];
-      int length = deflater.deflate(buffer);
-      return Arrays.copyOf(buffer, length);
-    } finally {
-      deflater.end();
-    }
   }
 
   /**
