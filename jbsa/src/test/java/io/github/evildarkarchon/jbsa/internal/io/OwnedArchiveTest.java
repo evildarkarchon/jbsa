@@ -177,19 +177,7 @@ final class OwnedArchiveTest {
               sessionAdmissions[0] = session.codecAdmissions();
               session.declareEntries(1);
               session.addDds(
-                  new EntryMetadata(
-                      ArchiveFamily.TES3_BSA,
-                      ArchiveEncoding.tes3(),
-                      0,
-                      "a",
-                      Optional.empty(),
-                      Map.of(),
-                      decoded,
-                      6,
-                      new EntryMetadata.Tes3(0, 0, 0, 0)),
-                  header,
-                  chunks,
-                  PayloadCodec.LZ4_RAW);
+                  syntheticMeta(0, "a", decoded, 6), header, chunks, PayloadCodec.LZ4_RAW);
               return inspection;
             })) {
       assertEquals(1, sessionAdmissions[0]);
@@ -875,8 +863,77 @@ final class OwnedArchiveTest {
     assertThrows(ClosedChannelException.class, () -> archive.openContent(0, () -> {}));
   }
 
-  /** Creates synthetic entry metadata for {@link OwnedArchive#load} mode tests. */
-  private static EntryMetadata syntheticMeta(long ordinal, String name, long decoded, long stored) {
+  /**
+   * Public {@link ArchiveEntry#openContent()} checks cursor heap summation against signed {@code
+   * long} overflow and reports {@code POLICY io.resource-capacity} at the entry's location instead
+   * of throwing {@link IllegalArgumentException} (JBSA-IO-005 / JBSA-LIB-009).
+   */
+  @Test
+  void publicOpenContentHeapOverflowReportsResourceCapacity() throws Exception {
+    byte[] rawHello = HexFormat.of().parseHex("5068656c6c6f");
+    byte[] ddsHeader = {68, 68, 83, 32};
+    Path path = Files.write(directory.resolve("overflow.bin"), rawHello).toAbsolutePath();
+    ResourceLimits hugeDecoded = new ResourceLimits(2, 1024, Long.MAX_VALUE, 0, 0, 16, 0);
+    var detection =
+        BethesdaArchives.standard()
+            .detect(Files.write(directory.resolve("selector-overflow"), new byte[] {0, 1, 0, 0}));
+
+    try (OpenArchive archive =
+        OwnedArchive.load(
+            path,
+            hugeDecoded,
+            Operation.OPEN,
+            session -> {
+              session.declareEntries(2);
+              session.add(
+                  syntheticMeta(0, "Data\\OverflowSpan.bin", Long.MAX_VALUE, rawHello.length),
+                  0,
+                  rawHello.length,
+                  PayloadCodec.LZ4_RAW);
+              session.addDds(
+                  syntheticMeta(1, "Textures\\Overflow.dds", Long.MAX_VALUE, rawHello.length),
+                  ddsHeader,
+                  List.of(
+                      new EntryMetadata.DdsChunk(
+                          0, rawHello.length, Long.MAX_VALUE - ddsHeader.length, 0, 0, 0)),
+                  PayloadCodec.LZ4_RAW);
+              return new ArchiveInspection(
+                  detection,
+                  new ArchiveMetadata.Tes3(2, 0, 0),
+                  new ArchiveAssessment(
+                      ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of()));
+            })) {
+      ArchiveAssessment structure = archive.inspection().assessment();
+      ArchiveException spanOverflow =
+          assertThrows(ArchiveException.class, () -> archive.entry(0).openContent());
+      assertEntryFailure(
+          spanOverflow,
+          FailureKind.POLICY,
+          "io.resource-capacity",
+          Operation.READ_CONTENT,
+          0,
+          "Data\\OverflowSpan.bin",
+          path,
+          true);
+      assertSame(structure, spanOverflow.assessment().orElseThrow());
+
+      ArchiveException ddsOverflow =
+          assertThrows(ArchiveException.class, () -> archive.entry(1).openContent());
+      assertEntryFailure(
+          ddsOverflow,
+          FailureKind.POLICY,
+          "io.resource-capacity",
+          Operation.READ_CONTENT,
+          1,
+          "Textures\\Overflow.dds",
+          path,
+          true);
+      assertSame(structure, ddsOverflow.assessment().orElseThrow());
+    }
+  }
+
+  /** Creates synthetic entry metadata shared by {@link OwnedArchive} unit and race tests. */
+  static EntryMetadata syntheticMeta(long ordinal, String name, long decoded, long stored) {
     return new EntryMetadata(
         ArchiveFamily.TES3_BSA,
         ArchiveEncoding.tes3(),
@@ -890,7 +947,7 @@ final class OwnedArchiveTest {
   }
 
   /** Compresses bytes with standard zlib framing for streaming cursor fixtures. */
-  private static byte[] deflate(byte[] input) {
+  static byte[] deflate(byte[] input) {
     Deflater deflater = new Deflater();
     try {
       deflater.setInput(input);
@@ -1023,20 +1080,7 @@ final class OwnedArchiveTest {
         Operation.OPEN,
         session -> {
           session.declareEntries(1);
-          session.add(
-              new EntryMetadata(
-                  ArchiveFamily.TES3_BSA,
-                  ArchiveEncoding.tes3(),
-                  0,
-                  "a",
-                  Optional.empty(),
-                  Map.of(),
-                  length,
-                  length,
-                  new EntryMetadata.Tes3(0, 0, 0, 0)),
-              0,
-              length,
-              PayloadCodec.STORED);
+          session.add(syntheticMeta(0, "a", length, length), 0, length, PayloadCodec.STORED);
           return inspection;
         });
   }
@@ -1072,58 +1116,19 @@ final class OwnedArchiveTest {
             .detect(Files.write(directory.resolve("selector"), new byte[] {0, 1, 0, 0}));
     session.declareEntries(4);
     session.add(
-        new EntryMetadata(
-            ArchiveFamily.TES3_BSA,
-            ArchiveEncoding.tes3(),
-            0,
-            "Data\\Span.bin",
-            Optional.empty(),
-            Map.of(),
-            rawLength,
-            rawLength,
-            new EntryMetadata.Tes3(0, 0, 0, 0)),
+        syntheticMeta(0, "Data\\Span.bin", rawLength, rawLength),
         0,
         rawLength,
         PayloadCodec.STORED);
     session.addDds(
-        new EntryMetadata(
-            ArchiveFamily.TES3_BSA,
-            ArchiveEncoding.tes3(),
-            1,
-            "Textures\\Example.dds",
-            Optional.empty(),
-            Map.of(),
-            ddsHeader.length + 5L,
-            rawLength,
-            new EntryMetadata.Tes3(0, 0, 0, 0)),
+        syntheticMeta(1, "Textures\\Example.dds", ddsHeader.length + 5L, rawLength),
         ddsHeader,
         List.of(new EntryMetadata.DdsChunk(0, rawLength, 5, 0, 0, 0)),
         PayloadCodec.LZ4_RAW);
     session.add(
-        new EntryMetadata(
-            ArchiveFamily.TES3_BSA,
-            ArchiveEncoding.tes3(),
-            2,
-            "Data\\ZlibSpan.bin",
-            Optional.empty(),
-            Map.of(),
-            5,
-            rawLength,
-            new EntryMetadata.Tes3(0, 0, 0, 0)),
-        0,
-        rawLength,
-        PayloadCodec.ZLIB);
+        syntheticMeta(2, "Data\\ZlibSpan.bin", 5, rawLength), 0, rawLength, PayloadCodec.ZLIB);
     session.addDds(
-        new EntryMetadata(
-            ArchiveFamily.TES3_BSA,
-            ArchiveEncoding.tes3(),
-            3,
-            "Textures\\Stored.dds",
-            Optional.empty(),
-            Map.of(),
-            ddsHeader.length + (long) rawLength,
-            rawLength,
-            new EntryMetadata.Tes3(0, 0, 0, 0)),
+        syntheticMeta(3, "Textures\\Stored.dds", ddsHeader.length + (long) rawLength, rawLength),
         ddsHeader,
         List.of(new EntryMetadata.DdsChunk(0, 0, rawLength, 0, 0, 0)),
         PayloadCodec.ZLIB);
@@ -1160,45 +1165,10 @@ final class OwnedArchiveTest {
               }
             }
           }
-          session.add(
-              new EntryMetadata(
-                  ArchiveFamily.TES3_BSA,
-                  ArchiveEncoding.tes3(),
-                  0,
-                  "Data\\Stored.bin",
-                  Optional.empty(),
-                  Map.of(),
-                  5,
-                  5,
-                  new EntryMetadata.Tes3(0, 0, 0, 0)),
-              0,
-              5,
-              PayloadCodec.STORED);
-          session.add(
-              new EntryMetadata(
-                  ArchiveFamily.TES3_BSA,
-                  ArchiveEncoding.tes3(),
-                  1,
-                  "Data\\RawSpan.bin",
-                  Optional.empty(),
-                  Map.of(),
-                  5,
-                  6,
-                  new EntryMetadata.Tes3(0, 0, 0, 0)),
-              0,
-              6,
-              PayloadCodec.LZ4_RAW);
+          session.add(syntheticMeta(0, "Data\\Stored.bin", 5, 5), 0, 5, PayloadCodec.STORED);
+          session.add(syntheticMeta(1, "Data\\RawSpan.bin", 5, 6), 0, 6, PayloadCodec.LZ4_RAW);
           session.addDds(
-              new EntryMetadata(
-                  ArchiveFamily.TES3_BSA,
-                  ArchiveEncoding.tes3(),
-                  2,
-                  "Textures\\RawDds.dds",
-                  Optional.empty(),
-                  Map.of(),
-                  ddsHeader.length + 5L,
-                  6,
-                  new EntryMetadata.Tes3(0, 0, 0, 0)),
+              syntheticMeta(2, "Textures\\RawDds.dds", ddsHeader.length + 5L, 6),
               ddsHeader,
               List.of(new EntryMetadata.DdsChunk(0, 6, 5, 0, 0, 0)),
               PayloadCodec.LZ4_RAW);
