@@ -2,10 +2,14 @@ package io.github.evildarkarchon.jbsa;
 
 import io.github.evildarkarchon.jbsa.internal.codec.Lz4Runtime;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
@@ -92,6 +96,41 @@ public final class RawLz4ExhaustionProbe {
         }
         openFirst(archive, ResourceLimits.standard());
       }
+      // Four 16 MiB raw-LZ4 entries extracted with 4 workers under a 256 MiB heap (64 MiB
+      // internal heap ceiling) and the portable provider: 4 cursor leases alone equal 64 MiB, which
+      // would deadlock two-phase admission, while single-phase atomic reservation finishes cleanly.
+      case "extract-parallel-raw-lz4-tight-heap" -> {
+        int entrySize = 16 << 20;
+        int entryCount = 4;
+        Path archive = root.resolve("parallel-tight.ba2");
+        List<PackSource> sources = new ArrayList<>();
+        for (int index = 0; index < entryCount; index++) {
+          byte[] pattern = ("tight-raw-" + index + ":").getBytes(StandardCharsets.US_ASCII);
+          sources.add(
+              new PackSource.GeneratedEntry(
+                  "Data/Block" + index + ".bin",
+                  entrySize,
+                  () -> repeatingChannel(pattern, entrySize)));
+        }
+        pack(multiGeneralRequest(archive, sources));
+        Path destination = root.resolve("extracted");
+        BethesdaArchives.standard()
+            .extract(
+                new ExtractRequest(
+                    archive,
+                    destination,
+                    EntrySelection.ALL,
+                    TargetPolicy.FAIL,
+                    DiagnosticPolicy.standard(),
+                    new WorkerSelection.UpTo(entryCount),
+                    OpenOptions.standard()),
+                OperationControl.standard());
+        for (int index = 0; index < entryCount; index++) {
+          byte[] pattern = ("tight-raw-" + index + ":").getBytes(StandardCharsets.US_ASCII);
+          verifyRepeatingFile(
+              destination.resolve("Data/Block" + index + ".bin"), pattern, entrySize);
+        }
+      }
       default -> throw new IllegalArgumentException(scenario);
     }
   }
@@ -154,6 +193,84 @@ public final class RawLz4ExhaustionProbe {
         standard.workerSelection(),
         options(),
         standard.ddsTarget());
+  }
+
+  /** A Starfield General v3 request with multiple raw-LZ4 entries packed sequentially. */
+  private static PackRequest multiGeneralRequest(Path target, List<PackSource> sources) {
+    var standard =
+        PackRequest.standard(
+            target,
+            ArchiveFamily.STARFIELD_GENERAL_BA2,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(3)), Optional.of(Ba2Subtype.GNRL), OptionalLong.of(3)),
+            sources,
+            Optional.empty());
+    return new PackRequest(
+        standard.destination(),
+        standard.family(),
+        standard.encoding(),
+        standard.compatibilityProfile(),
+        standard.sources(),
+        standard.targetPolicy(),
+        standard.diagnosticPolicy(),
+        standard.resourceLimits(),
+        new WorkerSelection.UpTo(1),
+        options(),
+        standard.ddsTarget());
+  }
+
+  /** Streams {@code totalBytes} of a repeating byte pattern without holding a 16 MiB array. */
+  private static ReadableByteChannel repeatingChannel(byte[] pattern, int totalBytes) {
+    return new ReadableByteChannel() {
+      private int position;
+      private boolean open = true;
+
+      @Override
+      public int read(ByteBuffer dst) {
+        if (!open) throw new IllegalStateException("closed");
+        if (position >= totalBytes) return -1;
+        int count = Math.min(dst.remaining(), totalBytes - position);
+        for (int index = 0; index < count; index++) {
+          dst.put(pattern[(position + index) % pattern.length]);
+        }
+        position += count;
+        return count;
+      }
+
+      @Override
+      public boolean isOpen() {
+        return open;
+      }
+
+      @Override
+      public void close() {
+        open = false;
+      }
+    };
+  }
+
+  /** Verifies an extracted file's exact length and repeating byte pattern in bounded windows. */
+  private static void verifyRepeatingFile(Path file, byte[] pattern, int expectedSize)
+      throws IOException {
+    if (Files.size(file) != expectedSize) {
+      throw new AssertionError("unexpected size for " + file + ": " + Files.size(file));
+    }
+    byte[] buffer = new byte[65536];
+    int position = 0;
+    try (var input = Files.newInputStream(file)) {
+      int count;
+      while ((count = input.read(buffer)) >= 0) {
+        for (int index = 0; index < count; index++) {
+          if (buffer[index] != pattern[(position + index) % pattern.length]) {
+            throw new AssertionError("byte mismatch at " + (position + index) + " in " + file);
+          }
+        }
+        position += count;
+      }
+    }
+    if (position != expectedSize) {
+      throw new AssertionError("short read for " + file + ": " + position);
+    }
   }
 
   /** A Starfield DDS v3 request whose one texture is packed as raw-LZ4 chunks. */

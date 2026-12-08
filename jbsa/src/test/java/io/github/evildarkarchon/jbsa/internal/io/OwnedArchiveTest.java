@@ -741,6 +741,140 @@ final class OwnedArchiveTest {
     }
   }
 
+  /**
+   * Waitable {@link OwnedArchive#openContent(long,
+   * io.github.evildarkarchon.jbsa.internal.codec.Checkpoint)} fails immediately with {@code POLICY
+   * io.resource-capacity} when no active child holds releasable credits, rolls back any partial
+   * single-phase raw-LZ4 cursor reservation without leaking, enforces bounds/limits/closed state,
+   * and leaves public {@link ArchiveEntry#openContent()} lazy and non-blocking.
+   */
+  @Test
+  void waitableOpenFailsImmediatelyWhenNoChildHoldsReleasableCredits() throws Exception {
+    byte[] rawHello = HexFormat.of().parseHex("5068656c6c6f");
+    byte[] ddsHeader = {68, 68, 83, 32};
+    Path path = Files.write(directory.resolve("impossible-fit.bin"), rawHello).toAbsolutePath();
+    IoContext context = IoContext.source(path, Operation.OPEN);
+    // 4 entries take 4 * 512 = 2048 index heap. Leaving 664 heap bytes admits one 517-byte lazy
+    // raw-LZ4 cursor lease, but never admits a zlib decoder (~66 KiB) or raw-LZ4 decode lease
+    // (>= 4096 heap bytes).
+    ResourceLimits limits = new ResourceLimits(4, 1024, 20L * 1024 * 1024, 0, 0, 16, 0);
+    ResourceBudget tightBudget = new ResourceBudget(limits, context, 2712, 100, 1);
+    var detection =
+        BethesdaArchives.standard()
+            .detect(Files.write(directory.resolve("selector-waitable"), new byte[] {0, 1, 0, 0}));
+
+    OwnedArchive archive =
+        OwnedArchive.load(
+            ArchiveInput.open(context),
+            limits,
+            context,
+            tightBudget,
+            session -> {
+              session.declareEntries(4);
+              session.add(
+                  syntheticMeta(0, "Data\\Zlib.bin", 5, rawHello.length),
+                  0,
+                  rawHello.length,
+                  PayloadCodec.ZLIB);
+              session.add(
+                  syntheticMeta(1, "Data\\RawSpan.bin", 5, rawHello.length),
+                  0,
+                  rawHello.length,
+                  PayloadCodec.LZ4_RAW);
+              session.addDds(
+                  syntheticMeta(2, "Textures\\RawDds.dds", ddsHeader.length + 5L, rawHello.length),
+                  ddsHeader,
+                  List.of(new EntryMetadata.DdsChunk(0, rawHello.length, 5, 0, 0, 0)),
+                  PayloadCodec.LZ4_RAW);
+              session.add(
+                  syntheticMeta(3, "Data\\OversizeRaw.bin", 17L * 1024 * 1024, rawHello.length),
+                  0,
+                  rawHello.length,
+                  PayloadCodec.LZ4_RAW);
+              return new ArchiveInspection(
+                  detection,
+                  new ArchiveMetadata.Tes3(4, 0, 0),
+                  new ArchiveAssessment(
+                      ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of()));
+            });
+    try {
+      ArchiveAssessment structure = archive.inspection().assessment();
+      assertThrows(IndexOutOfBoundsException.class, () -> archive.openContent(-1, () -> {}));
+      assertThrows(IndexOutOfBoundsException.class, () -> archive.openContent(4, () -> {}));
+
+      // Streaming entry that exceeds budget fails immediately when no sibling cursor is open.
+      int[] checks = {0};
+      ArchiveException zlibFailure =
+          assertThrows(ArchiveException.class, () -> archive.openContent(0, () -> checks[0]++));
+      assertEquals(1, checks[0], "impossible-fit must fail on the first attempt without waiting");
+      assertEntryFailure(
+          zlibFailure,
+          FailureKind.POLICY,
+          "io.resource-capacity",
+          Operation.READ_CONTENT,
+          0,
+          "Data\\Zlib.bin",
+          path,
+          true);
+      assertSame(structure, zlibFailure.assessment().orElseThrow());
+
+      // Single-phase raw-LZ4 Span and Dds reserve cursor + decode leases atomically; failing the
+      // decode lease rolls back the cursor lease and fails immediately with children.isEmpty().
+      checks[0] = 0;
+      ArchiveException rawSpanFailure =
+          assertThrows(ArchiveException.class, () -> archive.openContent(1, () -> checks[0]++));
+      assertEquals(1, checks[0]);
+      assertEntryFailure(
+          rawSpanFailure,
+          FailureKind.POLICY,
+          "io.resource-capacity",
+          Operation.READ_CONTENT,
+          1,
+          "Data\\RawSpan.bin",
+          path,
+          true);
+      assertSame(structure, rawSpanFailure.assessment().orElseThrow());
+
+      checks[0] = 0;
+      ArchiveException rawDdsFailure =
+          assertThrows(ArchiveException.class, () -> archive.openContent(2, () -> checks[0]++));
+      assertEquals(1, checks[0]);
+      assertEntryFailure(
+          rawDdsFailure,
+          FailureKind.POLICY,
+          "io.resource-capacity",
+          Operation.READ_CONTENT,
+          2,
+          "Textures\\RawDds.dds",
+          path,
+          true);
+      assertSame(structure, rawDdsFailure.assessment().orElseThrow());
+
+      // Oversized raw-LZ4 span reports codec.dispatch-limit before reserving capacity.
+      ArchiveException dispatchLimit =
+          assertThrows(ArchiveException.class, () -> archive.openContent(3, () -> {}));
+      assertEntryFailure(
+          dispatchLimit,
+          FailureKind.POLICY,
+          "codec.dispatch-limit",
+          Operation.READ_CONTENT,
+          3,
+          "Data\\OversizeRaw.bin",
+          path,
+          true);
+      assertSame(structure, dispatchLimit.assessment().orElseThrow());
+
+      // Public ArchiveEntry.openContent() remains lazy for LZ4_RAW and succeeds because the
+      // waitable failures above released their partial cursor leases without leaking.
+      try (EntryContent lazy = archive.entry(1).openContent()) {
+        assertTrue(lazy.isOpen());
+      }
+    } finally {
+      archive.close();
+    }
+    assertThrows(ClosedChannelException.class, () -> archive.openContent(0, () -> {}));
+  }
+
   /** Creates synthetic entry metadata for {@link OwnedArchive#load} mode tests. */
   private static EntryMetadata syntheticMeta(long ordinal, String name, long decoded, long stored) {
     return new EntryMetadata(

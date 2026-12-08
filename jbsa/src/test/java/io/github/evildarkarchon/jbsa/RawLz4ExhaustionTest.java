@@ -169,6 +169,16 @@ final class RawLz4ExhaustionTest {
     assertOutcome("read-dds-limit", READ_HEAP_MIB, true, readDdsLimit("PORTABLE"));
   }
 
+  /**
+   * Parallel extraction of four 16 MiB raw-LZ4 entries under a tight 256 MiB heap (64 MiB internal
+   * heap ceiling) and the portable provider completes without two-phase reservation deadlock.
+   */
+  @Test
+  void parallelRawLz4ExtractionAvoidsTwoPhaseDeadlockUnderTightPortableHeap() throws Exception {
+    assertOutcome(
+        "extract-parallel-raw-lz4-tight-heap", READ_HEAP_MIB, true, "PROVIDER PORTABLE", "OK");
+  }
+
   /** Expected lines of the scratch breach; the budget's preflight context locates it. */
   private static String[] packScratch(String provider) {
     return new String[] {
