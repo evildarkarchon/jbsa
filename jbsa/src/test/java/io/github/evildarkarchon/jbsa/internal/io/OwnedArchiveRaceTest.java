@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.Deflater;
 import org.junit.jupiter.api.Test;
 
 /** Barrier-controlled lifetime evidence, without sleeps or format-parser claims. */
@@ -74,11 +75,12 @@ final class OwnedArchiveRaceTest {
       EntryContent child = parent.entry(0).openContent();
       assertEquals(0, channel.reads, "index and child creation must be payload-lazy");
       AtomicReference<Throwable> failure = new AtomicReference<>();
+      ByteBuffer destination = ByteBuffer.allocate(1);
       Thread reader =
           new Thread(
               () -> {
                 try {
-                  child.read(ByteBuffer.allocate(1));
+                  child.read(destination);
                 } catch (Throwable cause) {
                   failure.set(cause);
                 }
@@ -94,9 +96,147 @@ final class OwnedArchiveRaceTest {
       reader.join(5000);
       assertFalse(reader.isAlive());
       assertInstanceOf(AsynchronousCloseException.class, failure.get());
+      assertEquals(0, destination.position(), "close winning a stored read must not advance dst");
       assertThrows(ClosedChannelException.class, () -> child.read(ByteBuffer.allocate(1)));
       assertEquals(1, channel.closes);
       assertFalse(child.isOpen());
+    }
+  }
+
+  /**
+   * Parent close unblocks and wins over in-flight streaming, raw-LZ4, and DDS chunk reads without
+   * deadlocking on synchronized codec decoders or throwing NullPointerException on nulled state.
+   */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 2})
+  void parentCloseWinsInFlightStreamingRawAndDdsReads(int completion) throws Exception {
+    byte[] zlibBytes = deflate("hello".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    byte[] rawBytes = HexFormat.of().parseHex("5068656c6c6f");
+    byte[] storedBytes = {41, 42};
+    byte[] ddsHeader = {68, 68, 83, 32};
+
+    // 1. StreamingSpan (ZLIB)
+    assertParentCloseWinsMode(
+        zlibBytes,
+        completion,
+        false,
+        session -> {
+          session.declareEntries(1);
+          session.add(
+              metadata(0, "zlib.bin", 5, zlibBytes.length), 0, zlibBytes.length, PayloadCodec.ZLIB);
+        });
+
+    // 2. RawLz4Span
+    assertParentCloseWinsMode(
+        rawBytes,
+        completion,
+        false,
+        session -> {
+          session.declareEntries(1);
+          session.add(
+              metadata(0, "raw.bin", 5, rawBytes.length), 0, rawBytes.length, PayloadCodec.LZ4_RAW);
+        });
+
+    // 3. Dds with a packed ZLIB chunk
+    assertParentCloseWinsMode(
+        zlibBytes,
+        completion,
+        true,
+        session -> {
+          session.declareEntries(1);
+          session.addDds(
+              metadata(0, "zlib.dds", ddsHeader.length + 5L, zlibBytes.length),
+              ddsHeader,
+              List.of(new EntryMetadata.DdsChunk(0, zlibBytes.length, 5, 0, 0, 0)),
+              PayloadCodec.ZLIB);
+        });
+
+    // 4. Dds with a packed raw-LZ4 chunk
+    assertParentCloseWinsMode(
+        rawBytes,
+        completion,
+        true,
+        session -> {
+          session.declareEntries(1);
+          session.addDds(
+              metadata(0, "raw.dds", ddsHeader.length + 5L, rawBytes.length),
+              ddsHeader,
+              List.of(new EntryMetadata.DdsChunk(0, rawBytes.length, 5, 0, 0, 0)),
+              PayloadCodec.LZ4_RAW);
+        });
+
+    // 5. Dds with two stored chunks (chunk 0 completes just as parent closes)
+    assertParentCloseWinsMode(
+        storedBytes,
+        completion,
+        true,
+        session -> {
+          session.declareEntries(1);
+          session.addDds(
+              metadata(0, "stored.dds", ddsHeader.length + 2L, storedBytes.length),
+              ddsHeader,
+              List.of(
+                  new EntryMetadata.DdsChunk(0, 0, 1, 0, 0, 0),
+                  new EntryMetadata.DdsChunk(1, 0, 1, 0, 0, 0)),
+              PayloadCodec.ZLIB);
+        });
+  }
+
+  /** Drives one mode into a blocked channel read, closes the parent archive, and checks races. */
+  private static void assertParentCloseWinsMode(
+      byte[] payload, int completion, boolean drainDdsHeader, IndexPopulator populator)
+      throws Exception {
+    ControlledChannel channel = new ControlledChannel(payload);
+    channel.block = true;
+    channel.completion = completion;
+    OpenArchive parent = open(channel, populator);
+    try {
+      EntryContent child = parent.entry(0).openContent();
+      if (drainDdsHeader) {
+        assertEquals(4, child.read(ByteBuffer.allocate(4)));
+      }
+      assertEquals(0, channel.reads, "index, child creation, and DDS header must not read chunks");
+      AtomicReference<Throwable> failure = new AtomicReference<>();
+      Thread reader =
+          new Thread(
+              () -> {
+                try {
+                  // Read enough to complete a chunk or hit EOF if completion == 0 succeeds.
+                  while (child.read(ByteBuffer.allocate(16)) >= 0) {}
+                } catch (Throwable cause) {
+                  failure.set(cause);
+                }
+              });
+      reader.start();
+      try {
+        assertTrue(channel.entered.await(5, TimeUnit.SECONDS));
+        AtomicReference<Throwable> closeFailure = new AtomicReference<>();
+        Thread closer =
+            new Thread(
+                () -> {
+                  try {
+                    parent.close();
+                    parent.close();
+                  } catch (Throwable cause) {
+                    closeFailure.set(cause);
+                  }
+                });
+        closer.start();
+        // Parent close must unblock the channel read itself rather than waiting on a decoder lock.
+        closer.join(3000);
+        assertFalse(closer.isAlive(), "parent.close() deadlocked behind an in-flight decoder read");
+        assertNull(closeFailure.get());
+      } finally {
+        channel.release.countDown();
+      }
+      reader.join(5000);
+      assertFalse(reader.isAlive());
+      assertInstanceOf(AsynchronousCloseException.class, failure.get());
+      assertThrows(ClosedChannelException.class, () -> child.read(ByteBuffer.allocate(1)));
+      assertEquals(1, channel.closes);
+      assertFalse(child.isOpen());
+    } finally {
+      parent.close();
     }
   }
 
@@ -164,6 +304,17 @@ final class OwnedArchiveRaceTest {
 
   /** Supplies a structural index directly to the unexported constructor seam. */
   private static OpenArchive open(ControlledChannel channel) throws Exception {
+    return open(
+        channel,
+        session -> {
+          session.declareEntries(1);
+          session.add(metadata(0, "a", 2, 2), 0, 2, PayloadCodec.STORED);
+        });
+  }
+
+  /** Supplies a custom single-entry index backed by {@code channel}. */
+  private static OpenArchive open(ControlledChannel channel, IndexPopulator populator)
+      throws Exception {
     IoContext context = IoContext.source(Path.of("synthetic.bin"), Operation.OPEN);
     ArchiveDetection detection =
         new ArchiveDetection(
@@ -178,21 +329,7 @@ final class OwnedArchiveRaceTest {
         ResourceLimits.standard(),
         context,
         session -> {
-          session.declareEntries(1);
-          session.add(
-              new EntryMetadata(
-                  ArchiveFamily.TES3_BSA,
-                  ArchiveEncoding.tes3(),
-                  0,
-                  "a",
-                  Optional.empty(),
-                  Map.of(),
-                  2,
-                  2,
-                  new EntryMetadata.Tes3(0, 0, 0, 0)),
-              0,
-              2,
-              PayloadCodec.STORED);
+          populator.populate(session);
           return new ArchiveInspection(
               detection,
               new ArchiveMetadata.Tes3(1, 0, 0),
@@ -201,18 +338,61 @@ final class OwnedArchiveRaceTest {
         });
   }
 
+  /** Populates one test entry on an {@link IndexSession}. */
+  @FunctionalInterface
+  private interface IndexPopulator {
+    void populate(IndexSession session) throws IOException;
+  }
+
+  /** Builds synthetic entry metadata for race fixtures. */
+  private static EntryMetadata metadata(long ordinal, String name, long decoded, long stored) {
+    return new EntryMetadata(
+        ArchiveFamily.TES3_BSA,
+        ArchiveEncoding.tes3(),
+        ordinal,
+        name,
+        Optional.empty(),
+        Map.of(),
+        decoded,
+        stored,
+        new EntryMetadata.Tes3(0, 0, 0, 0));
+  }
+
+  /** Compresses bytes with standard zlib framing for streaming-decoder race fixtures. */
+  private static byte[] deflate(byte[] input) {
+    Deflater deflater = new Deflater();
+    try {
+      deflater.setInput(input);
+      deflater.finish();
+      byte[] buffer = new byte[Math.max(64, input.length * 2)];
+      int length = deflater.deflate(buffer);
+      return Arrays.copyOf(buffer, length);
+    } finally {
+      deflater.end();
+    }
+  }
+
   /**
    * Models a provider completing after close and a late truncation, independently of cursor code.
    */
   private static final class ControlledChannel extends FileChannel {
     final CountDownLatch entered = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
+    private final byte[] bytes;
     boolean block;
     boolean truncate;
     boolean failClose;
     int completion;
     volatile int closes;
     volatile int reads;
+
+    private ControlledChannel() {
+      this(new byte[] {41, 42});
+    }
+
+    private ControlledChannel(byte[] bytes) {
+      this.bytes = bytes.clone();
+    }
 
     /** Signals read admission and optionally waits for the parent-close barrier. */
     @Override
@@ -229,14 +409,15 @@ final class OwnedArchiveRaceTest {
       }
       if (completion == 1) return -1;
       if (completion == 2) throw new IOException("simulated provider read failure");
-      if (position >= (truncate ? 1 : 2)) return -1;
-      dst.put((byte) (41 + position));
+      int limit = truncate ? Math.min(1, bytes.length) : bytes.length;
+      if (position >= limit) return -1;
+      dst.put(bytes[Math.toIntExact(position)]);
       return 1;
     }
 
     @Override
     public long size() {
-      return 2;
+      return bytes.length;
     }
 
     /** Releases the simulated blocked read, as a real interruptible handle close would. */

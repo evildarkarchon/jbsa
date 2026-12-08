@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.zip.Deflater;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -541,6 +542,244 @@ final class OwnedArchiveTest {
           archive.metadataBytes(),
           () -> "retained metadataBytes after close for " + fixture.path().getFileName());
     }
+  }
+
+  /**
+   * Every cursor mode (stored span, streaming zlib and BSA LZ4 frame spans, raw-LZ4 span, and
+   * mixed-chunk DDS with zlib+stored and raw-LZ4+stored chunks) honors zero-capacity reads, streams
+   * exact bytes through small windows, establishes terminal EOF assessment only at -1, and releases
+   * budget leases cleanly on {@link EntryContent#close()} without leaking credits.
+   */
+  @Test
+  void everyCursorModeStreamsCleanlyAndReleasesBudgetOnClose() throws Exception {
+    byte[] storedPayload = "stored!".getBytes(StandardCharsets.US_ASCII);
+    byte[] zlibPlain = "zlib-payload".getBytes(StandardCharsets.US_ASCII);
+    byte[] zlibPacked = deflate(zlibPlain);
+    byte[] rawPacked = HexFormat.of().parseHex("5068656c6c6f"); // "hello"
+    byte[] rawPlain = "hello".getBytes(StandardCharsets.US_ASCII);
+    byte[] ddsHeader = {68, 68, 83, 32};
+
+    // Concatenate the spans into one backing file so each entry has distinct nonzero offsets.
+    int storedOffset = 0;
+    int zlibOffset = storedPayload.length;
+    int rawOffset = zlibOffset + zlibPacked.length;
+    byte[] backing = new byte[Math.max(65536, rawOffset + rawPacked.length)];
+    System.arraycopy(storedPayload, 0, backing, storedOffset, storedPayload.length);
+    System.arraycopy(zlibPacked, 0, backing, zlibOffset, zlibPacked.length);
+    System.arraycopy(rawPacked, 0, backing, rawOffset, rawPacked.length);
+    Path synthetic = Files.write(directory.resolve("modes.bin"), backing);
+
+    var detection =
+        BethesdaArchives.standard()
+            .detect(Files.write(directory.resolve("selector"), new byte[] {0, 1, 0, 0}));
+    byte[][] expectedByOrdinal = {
+      storedPayload,
+      zlibPlain,
+      rawPlain,
+      concat(ddsHeader, zlibPlain, storedPayload),
+      concat(ddsHeader, rawPlain, storedPayload),
+      concat(ddsHeader, storedPayload)
+    };
+
+    OpenArchive archive =
+        OwnedArchive.load(
+            synthetic,
+            ResourceLimits.standard(),
+            Operation.OPEN,
+            session -> {
+              session.declareEntries(6);
+              session.add(
+                  syntheticMeta(0, "stored.bin", storedPayload.length, storedPayload.length),
+                  storedOffset,
+                  storedPayload.length,
+                  PayloadCodec.STORED);
+              session.add(
+                  syntheticMeta(1, "zlib.bin", zlibPlain.length, zlibPacked.length),
+                  zlibOffset,
+                  zlibPacked.length,
+                  PayloadCodec.ZLIB);
+              session.add(
+                  syntheticMeta(2, "raw.bin", rawPlain.length, rawPacked.length),
+                  rawOffset,
+                  rawPacked.length,
+                  PayloadCodec.LZ4_RAW);
+              session.addDds(
+                  syntheticMeta(
+                      3,
+                      "mixed-zlib.dds",
+                      ddsHeader.length + zlibPlain.length + storedPayload.length,
+                      zlibPacked.length + storedPayload.length),
+                  ddsHeader,
+                  List.of(
+                      new EntryMetadata.DdsChunk(
+                          zlibOffset, zlibPacked.length, zlibPlain.length, 0, 0, 0),
+                      new EntryMetadata.DdsChunk(storedOffset, 0, storedPayload.length, 1, 1, 0)),
+                  PayloadCodec.ZLIB);
+              session.addDds(
+                  syntheticMeta(
+                      4,
+                      "mixed-raw.dds",
+                      ddsHeader.length + rawPlain.length + storedPayload.length,
+                      rawPacked.length + storedPayload.length),
+                  ddsHeader,
+                  List.of(
+                      new EntryMetadata.DdsChunk(
+                          rawOffset, rawPacked.length, rawPlain.length, 0, 0, 0),
+                      new EntryMetadata.DdsChunk(storedOffset, 0, storedPayload.length, 1, 1, 0)),
+                  PayloadCodec.LZ4_RAW);
+              session.addDds(
+                  syntheticMeta(
+                      5,
+                      "stored-only.dds",
+                      ddsHeader.length + storedPayload.length,
+                      storedPayload.length),
+                  ddsHeader,
+                  List.of(
+                      new EntryMetadata.DdsChunk(storedOffset, 0, storedPayload.length, 0, 0, 0)),
+                  PayloadCodec.ZLIB);
+              return new ArchiveInspection(
+                  detection,
+                  new ArchiveMetadata.Tes3(6, 0, 0),
+                  new ArchiveAssessment(
+                      ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of()));
+            });
+    List<EntryContent> ballast = new ArrayList<>();
+    try {
+      for (int ordinal = 0; ordinal < expectedByOrdinal.length; ordinal++) {
+        try (EntryContent content = archive.entry(ordinal).openContent()) {
+          assertEquals(0, content.read(ByteBuffer.allocate(0)));
+          assertTrue(content.assessment().isEmpty());
+          assertArrayEquals(
+              expectedByOrdinal[ordinal], readAll(content, expectedByOrdinal[ordinal].length));
+          assertEquals(
+              new ValidationExtent.Payloads(Set.of((long) ordinal)),
+              content.assessment().orElseThrow().extent());
+        }
+      }
+      // Repeatedly open, partially read, and abandon every mode under an almost-full budget
+      // (only enough room for ~2 zlib cursors at a time) to prove Content.close() releases leases.
+      while (true) {
+        try {
+          ballast.add(archive.entry(1).openContent());
+        } catch (ArchiveException full) {
+          assertEquals(
+              "io.resource-capacity", full.primaryFailure().diagnosticIdentifier().orElseThrow());
+          break;
+        }
+      }
+      // Release 2 zlib cursors (~133 KiB heap / 128 KiB native) — enough for 1 cursor at a time,
+      // never enough for 24 leaked ones.
+      ballast.removeLast().close();
+      ballast.removeLast().close();
+      for (int round = 0; round < 4; round++) {
+        for (int ordinal = 0; ordinal < expectedByOrdinal.length; ordinal++) {
+          try (EntryContent content = archive.entry(ordinal).openContent()) {
+            assertTrue(content.read(ByteBuffer.allocate(5)) > 0);
+            assertTrue(content.assessment().isEmpty());
+          }
+        }
+      }
+    } finally {
+      archive.close();
+    }
+    // Parent close must invalidate every remaining ballast cursor cleanly.
+    for (EntryContent held : ballast) {
+      assertFalse(held.isOpen());
+      assertThrows(ClosedChannelException.class, () -> held.read(ByteBuffer.allocate(1)));
+    }
+
+    // Also verify StreamingSpan for BSA 0x69 LZ4 frame: zero-capacity read, exact decode, and
+    // clean native/heap lease release across repeated open/close cycles (exceeding 3x native cap).
+    Path ssePath = directory.resolve("sse-lz4.bsa");
+    byte[] ssePayload =
+        "bsa-lz4-frame-streaming-check-".repeat(64).getBytes(StandardCharsets.US_ASCII);
+    var sseStandard =
+        PackRequest.standard(
+            ssePath,
+            ArchiveFamily.SSE_BSA,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(0x69)), Optional.empty(), OptionalLong.empty()),
+            List.of(generated("meshes/frame.bin", ssePayload)),
+            Optional.empty());
+    BethesdaArchives.standard()
+        .pack(
+            new PackRequest(
+                sseStandard.destination(),
+                sseStandard.family(),
+                sseStandard.encoding(),
+                sseStandard.compatibilityProfile(),
+                sseStandard.sources(),
+                sseStandard.targetPolicy(),
+                sseStandard.diagnosticPolicy(),
+                sseStandard.resourceLimits(),
+                sseStandard.workerSelection(),
+                new PackOptions(
+                    List.of(),
+                    PackOptions.Compression.LZ4_FRAME,
+                    false,
+                    new PackOptions.Splitting.UpToBytes(0),
+                    FlagSelection.AUTOMATIC,
+                    FlagSelection.AUTOMATIC),
+                sseStandard.ddsTarget()),
+            OperationControl.standard());
+    try (OpenArchive sse = BethesdaArchives.standard().open(ssePath, OpenOptions.standard())) {
+      // 6 sequential open/partial-read/close cycles exceed the ~3-frame native ceiling if leaked.
+      for (int cycle = 0; cycle < 6; cycle++) {
+        try (EntryContent content = sse.entry(0).openContent()) {
+          assertEquals(0, content.read(ByteBuffer.allocate(0)));
+          assertTrue(content.assessment().isEmpty());
+          if (cycle == 5) {
+            assertArrayEquals(ssePayload, readAll(content, ssePayload.length));
+            assertEquals(
+                new ValidationExtent.Payloads(Set.of(0L)),
+                content.assessment().orElseThrow().extent());
+          } else {
+            assertTrue(content.read(ByteBuffer.allocate(16)) > 0);
+          }
+        }
+      }
+    }
+  }
+
+  /** Creates synthetic entry metadata for {@link OwnedArchive#load} mode tests. */
+  private static EntryMetadata syntheticMeta(long ordinal, String name, long decoded, long stored) {
+    return new EntryMetadata(
+        ArchiveFamily.TES3_BSA,
+        ArchiveEncoding.tes3(),
+        ordinal,
+        name,
+        Optional.empty(),
+        Map.of(),
+        decoded,
+        stored,
+        new EntryMetadata.Tes3(0, 0, 0, 0));
+  }
+
+  /** Compresses bytes with standard zlib framing for streaming cursor fixtures. */
+  private static byte[] deflate(byte[] input) {
+    Deflater deflater = new Deflater();
+    try {
+      deflater.setInput(input);
+      deflater.finish();
+      byte[] buffer = new byte[Math.max(64, input.length * 2)];
+      int length = deflater.deflate(buffer);
+      return java.util.Arrays.copyOf(buffer, length);
+    } finally {
+      deflater.end();
+    }
+  }
+
+  /** Concatenates byte arrays into one expected payload buffer. */
+  private static byte[] concat(byte[]... parts) {
+    int total = 0;
+    for (byte[] part : parts) total += part.length;
+    byte[] combined = new byte[total];
+    int offset = 0;
+    for (byte[] part : parts) {
+      System.arraycopy(part, 0, combined, offset, part.length);
+      offset += part.length;
+    }
+    return combined;
   }
 
   /** Supplies a fresh channel with its declared exact source length. */

@@ -179,39 +179,87 @@ public final class OwnedArchive implements OpenArchive {
   }
 
   /**
-   * An encoded range has no decoded cache; each compressed child owns independent codec state.
-   * {@link IndexSession} fills the table during the load.
+   * An indexed payload's storage layout; each open cursor owns independent decode state and never
+   * caches decoded bytes on the archive. {@link IndexSession} populates the table during load.
    */
-  record StoredEntry(
-      EntryMetadata metadata,
-      long offset,
-      long streamSize,
-      PayloadCodec codec,
-      byte[] header,
-      List<EntryMetadata.DdsChunk> chunks) {
-    /** Retains the existing single-span representation for non-texture entries. */
-    StoredEntry(EntryMetadata metadata, long offset, long streamSize, PayloadCodec codec) {
-      this(metadata, offset, streamSize, codec, null, List.of());
-    }
-  }
+  sealed interface StoredEntry permits StoredEntry.Span, StoredEntry.Dds {
+    /** Returns the entry's detached metadata. */
+    EntryMetadata metadata();
 
-  /**
-   * Charges whole General blocks but only the largest independently decoded DDS chunk.
-   *
-   * <p>This is the cursor's own decoded copy of a whole-block codec's payload (raw LZ4), which it
-   * charges on top of the admitted codec's cost; a streaming codec's cursor holds no copy, so it
-   * charges nothing here. {@link PayloadCodec#decodedCopyBytes} decides which codecs hold one.
-   */
-  private static long decodedCopyHeap(StoredEntry stored) {
-    long largestBlock =
-        stored.header() == null
-            ? stored.metadata().decodedSize()
-            : stored.chunks().stream()
+    /** Returns the entry's payload codec, or {@link PayloadCodec#STORED} if no byte is packed. */
+    PayloadCodec codec();
+
+    /**
+     * Charges whole General blocks but only the largest independently decoded DDS chunk.
+     *
+     * <p>This is the cursor's own decoded copy of a whole-block codec's payload (raw LZ4), which it
+     * charges on top of the admitted codec's cost; a streaming codec's cursor holds no copy, so it
+     * charges nothing here. {@link PayloadCodec#decodedCopyBytes} decides which codecs hold one.
+     */
+    long decodedCopyHeap();
+
+    /**
+     * Returns the streaming decoder cost charged when opening a cursor for an admitted non-raw
+     * codec. Whole-block codecs ({@link PayloadCodec#LZ4_RAW}) reserve their decode cost per block
+     * rather than through this method.
+     */
+    AdmittedCodec.Cost openDecodeCost(AdmittedCodec admitted);
+
+    /** A single contiguous payload span (TES3, Versioned BSA, General BA2). */
+    record Span(EntryMetadata metadata, long offset, long streamSize, PayloadCodec codec)
+        implements StoredEntry {
+      /** Validates required components. */
+      public Span {
+        Objects.requireNonNull(metadata, "metadata");
+        Objects.requireNonNull(codec, "codec");
+      }
+
+      @Override
+      public long decodedCopyHeap() {
+        return codec.decodedCopyBytes(metadata.decodedSize());
+      }
+
+      @Override
+      public AdmittedCodec.Cost openDecodeCost(AdmittedCodec admitted) {
+        return admitted.decodeCost(streamSize, metadata.decodedSize());
+      }
+    }
+
+    /**
+     * A DX10 texture entry: a reconstructed DDS header followed by independently bounded chunks.
+     */
+    record Dds(
+        EntryMetadata metadata,
+        byte[] header,
+        List<EntryMetadata.DdsChunk> chunks,
+        PayloadCodec codec)
+        implements StoredEntry {
+      /** Defensively copies the generated header and chunk list. */
+      public Dds {
+        Objects.requireNonNull(metadata, "metadata");
+        header = Objects.requireNonNull(header, "header").clone();
+        chunks = List.copyOf(Objects.requireNonNull(chunks, "chunks"));
+        Objects.requireNonNull(codec, "codec");
+      }
+
+      @Override
+      public long decodedCopyHeap() {
+        long largestChunk =
+            chunks.stream()
                 .filter(chunk -> chunk.packedSize() != 0)
                 .mapToLong(EntryMetadata.DdsChunk::unpackedSize)
                 .max()
                 .orElse(0);
-    return stored.codec().decodedCopyBytes(largestBlock);
+        return codec.decodedCopyBytes(largestChunk);
+      }
+
+      @Override
+      public AdmittedCodec.Cost openDecodeCost(AdmittedCodec admitted) {
+        // Streaming DDS chunks use ZLIB or STORED, whose decode cost is constant across chunk
+        // sizes.
+        return admitted.maxDecodeCost();
+      }
+    }
   }
 
   /** Returns detached structural evidence, including after the owned input has closed. */
@@ -275,12 +323,10 @@ public final class OwnedArchive implements OpenArchive {
                       ? null
                       : admitted(stored.codec(), payloadContext);
               AdmittedCodec.Cost cost =
-                  codec == null
-                      ? new AdmittedCodec.Cost(0, 0)
-                      : codec.decodeCost(stored.streamSize(), stored.metadata().decodedSize());
+                  codec == null ? new AdmittedCodec.Cost(0, 0) : stored.openDecodeCost(codec);
               ResourceBudget.Lease credit =
                   reserve(
-                      OPEN_CURSOR_HEAP_BYTES + decodedCopyHeap(stored) + cost.heapBytes(),
+                      OPEN_CURSOR_HEAP_BYTES + stored.decodedCopyHeap() + cost.heapBytes(),
                       cost.nativeBytes(),
                       payloadContext);
               Content content;
@@ -384,7 +430,9 @@ public final class OwnedArchive implements OpenArchive {
   }
 
   /**
-   * Invalidates children before releasing the handle; concurrent closers observe completed cleanup.
+   * Invalidates children and closes the shared handle before releasing per-mode codec state, so an
+   * in-flight streaming decoder blocked in {@link #input} unblocks before its synchronized {@code
+   * close()} runs; concurrent closers observe completed cleanup.
    */
   @Override
   public void close() throws IOException {
@@ -393,48 +441,124 @@ public final class OwnedArchive implements OpenArchive {
       closed = true;
       for (Content child : children) {
         child.open = false;
-        if (child.decoder != null) child.decoder.close();
-        child.decodedRawLz4 = null;
-        child.credit.close();
       }
-      children.clear();
       try {
         input.close();
       } finally {
-        budget.close();
+        try {
+          for (Content child : children) {
+            child.release();
+          }
+          children.clear();
+        } finally {
+          budget.close();
+        }
       }
     }
   }
 
-  /** Independent sequential cursor; the lifetime lock is never held across an input read. */
+  /** Selects and initializes the per-mode decode cursor state for an indexed entry. */
+  private CursorMode openMode(
+      StoredEntry stored,
+      AdmittedCodec codec,
+      ResourceBudget.Lease credit,
+      IoContext payloadContext)
+      throws ArchiveException {
+    return switch (stored) {
+      case StoredEntry.Span span ->
+          switch (span.codec()) {
+            case STORED -> new StoredSpan(span, payloadContext);
+            case ZLIB, BSA_LZ4_FRAME -> new StreamingSpan(span, codec, credit, payloadContext);
+            case LZ4_RAW -> new RawLz4Span(span, payloadContext);
+          };
+      case StoredEntry.Dds dds -> new Dds(dds, codec, credit, payloadContext);
+    };
+  }
+
+  /**
+   * Decodes one exact raw-LZ4 span into the heap credit owned by {@code content}. The raw codec is
+   * admitted at the archive's first raw decode and reused after; its whole-block working set is
+   * reserved under {@link #lifetime} for this call only and released on return, so a capability or
+   * capacity failure surfaces from {@code read()} at the entry and concurrent close cannot observe
+   * a closed budget.
+   */
+  private ByteBuffer decodeRawLz4(
+      Content content,
+      PayloadCodec codec,
+      long offset,
+      long streamSize,
+      long decodedSize,
+      IoContext payloadContext)
+      throws IOException {
+    AdmittedCodec.checkDecodeSize(codec, streamSize, decodedSize, payloadContext);
+    ByteBuffer decoded = ByteBuffer.allocate(Math.toIntExact(decodedSize));
+    Checkpoint interruption =
+        () -> {
+          if (Thread.currentThread().isInterrupted()) throw new ClosedByInterruptException();
+        };
+    // Admission, then interruption, then the charge: the order the self-reserving decoder kept, so
+    // a capability failure or an interrupt still wins over capacity exhaustion.
+    AdmittedCodec raw = admitted(codec, payloadContext);
+    interruption.check();
+    AdmittedCodec.Cost cost = raw.decodeCost(streamSize, decodedSize);
+    ResourceBudget.Lease lease;
+    synchronized (lifetime) {
+      content.requireOpenForCompletion();
+      lease = reserve(cost.heapBytes(), cost.nativeBytes(), payloadContext);
+    }
+    try (lease) {
+      raw.decode(
+          (relative, bytes) ->
+              input.readExact(Math.addExact(offset, relative), bytes, payloadContext),
+          streamSize,
+          decodedSize,
+          (relative, bytes) -> {
+            if (relative != decoded.position())
+              throw payloadContext.failure(
+                  FailureKind.INTERNAL, "codec.nonsequential-output", null);
+            decoded.put(bytes);
+          },
+          interruption,
+          lease,
+          payloadContext);
+    }
+    return decoded.flip();
+  }
+
+  /**
+   * Serves the next bounded window of {@code decoded} into {@code destination}, which has room.
+   * Window copying is cursor logic, shared by {@link RawLz4Span} and {@link Dds}.
+   *
+   * @return the bytes copied, or -1 once the decoded block is exhausted
+   */
+  private static int copyDecoded(ByteBuffer decoded, ByteBuffer destination) {
+    if (!decoded.hasRemaining()) return -1;
+    int count = Math.min(destination.remaining(), decoded.remaining());
+    ByteBuffer window = decoded.slice();
+    window.limit(count);
+    destination.put(window);
+    decoded.position(decoded.position() + count);
+    return count;
+  }
+
+  /**
+   * Independent sequential cursor shell owning serialization, close linearization, terminal EOF
+   * publication, and budget release; per-mode decode state lives in {@link CursorMode}.
+   */
   private final class Content implements EntryContent {
-    private final StoredEntry stored;
+    private final long ordinal;
     private final ResourceBudget.Lease credit;
-    private final IoContext payloadContext;
-
-    /** The entry's admitted codec, or null for raw LZ4, which is admitted at its first decode. */
-    private final AdmittedCodec codec;
-
-    /**
-     * The live streaming decoder: an ordinary zlib or BSA frame payload's, created with the cursor,
-     * or the current DDS chunk's (zlib or stored), created under the lifetime lock and closed at
-     * the chunk's end.
-     */
-    private PayloadDecoder decoder;
-
-    private ByteBuffer decodedRawLz4;
-    private int chunkIndex;
+    private final CursorMode mode;
     private final Object reads = new Object();
     private boolean open = true;
-    private long position;
     private volatile ArchiveAssessment assessment;
 
     /**
-     * Adopts reserved credits and creates at most one parent-owned ordinary-payload decoder.
+     * Adopts reserved credits and initializes the entry's per-mode decode state.
      *
      * @param codec the codec openContent admitted, or null for raw LZ4
      * @param payloadContext the entry-scoped location for every failure from this cursor
-     * @throws ArchiveException if the LZ4 frame decoder cannot be created
+     * @throws ArchiveException if a streaming decoder cannot be created
      */
     private Content(
         StoredEntry stored,
@@ -442,23 +566,9 @@ public final class OwnedArchive implements OpenArchive {
         AdmittedCodec codec,
         IoContext payloadContext)
         throws ArchiveException {
-      this.stored = stored;
+      this.ordinal = stored.metadata().ordinal();
       this.credit = credit;
-      this.codec = codec;
-      this.payloadContext = payloadContext;
-      // Ordinary stored content keeps the copy loop in read(), whose completion shares close's
-      // linearization point; DDS entries create one decoder per chunk in readDds instead.
-      decoder =
-          stored.header() == null && codec != null && codec.codec() != PayloadCodec.STORED
-              ? codec.decoder(
-                  (offset, bytes) ->
-                      input.readExact(
-                          Math.addExact(stored.offset(), offset), bytes, payloadContext),
-                  stored.streamSize(),
-                  stored.metadata().decodedSize(),
-                  credit,
-                  payloadContext)
-              : null;
+      this.mode = openMode(stored, codec, credit, payloadContext);
     }
 
     /** Returns terminal EOF evidence when established, retaining it after any subsequent close. */
@@ -491,41 +601,7 @@ public final class OwnedArchive implements OpenArchive {
             throw new ClosedByInterruptException();
           }
           if (destination.isReadOnly()) throw new java.nio.ReadOnlyBufferException();
-          if (stored.header() != null) {
-            return publishRead(readDds(destination));
-          }
-          if (decoder != null) {
-            return publishRead(decoder.read(destination));
-          }
-          if (stored.codec().decodesWholeBlocks()) {
-            return publishRead(readRawLz4(destination));
-          }
-          int count =
-              (int)
-                  Math.min(
-                      Math.min(destination.remaining(), ExactIo.WINDOW_BYTES),
-                      stored.metadata().decodedSize() - position);
-          ByteBuffer window = destination.slice();
-          window.limit(count);
-          if (count > 0)
-            input.readExact(Math.addExact(stored.offset(), position), window, payloadContext);
-          synchronized (lifetime) {
-            // Completion and close share a linearization point even if the native read succeeded.
-            if (!open || closed) throw new AsynchronousCloseException();
-            if (!destination.hasRemaining()) return 0;
-            if (count == 0) {
-              if (assessment == null)
-                assessment =
-                    new ArchiveAssessment(
-                        inspection.assessment().disposition(),
-                        new ValidationExtent.Payloads(Set.of(stored.metadata().ordinal())),
-                        inspection.assessment().diagnostics());
-              return -1;
-            }
-            position += count;
-            destination.position(destination.position() + count);
-            return count;
-          }
+          return mode.read(this, destination);
         } catch (ClosedByInterruptException cause) {
           try {
             OwnedArchive.this.close();
@@ -544,12 +620,30 @@ public final class OwnedArchive implements OpenArchive {
             if (!open || closed) throw new AsynchronousCloseException();
             close();
             throw contentFailure(
-                stored.metadata().ordinal(),
-                assessment == null ? inspection.assessment() : assessment,
-                cause);
+                ordinal, assessment == null ? inspection.assessment() : assessment, cause);
           }
         }
       }
+    }
+
+    /**
+     * Requires both this cursor and its parent archive to remain open; must be called under {@link
+     * #lifetime}.
+     */
+    private void requireOpenForCompletion() throws AsynchronousCloseException {
+      if (!open || closed) throw new AsynchronousCloseException();
+    }
+
+    /** Records terminal payload validation evidence once under {@link #lifetime} and returns -1. */
+    private int publishEof() {
+      if (assessment == null) {
+        assessment =
+            new ArchiveAssessment(
+                inspection.assessment().disposition(),
+                new ValidationExtent.Payloads(Set.of(ordinal)),
+                inspection.assessment().diagnostics());
+      }
+      return -1;
     }
 
     /**
@@ -557,133 +651,16 @@ public final class OwnedArchive implements OpenArchive {
      */
     private int publishRead(int count) throws AsynchronousCloseException {
       synchronized (lifetime) {
-        if (!open || closed) throw new AsynchronousCloseException();
-        if (count < 0 && assessment == null)
-          assessment =
-              new ArchiveAssessment(
-                  inspection.assessment().disposition(),
-                  new ValidationExtent.Payloads(Set.of(stored.metadata().ordinal())),
-                  inspection.assessment().diagnostics());
-        return count;
+        requireOpenForCompletion();
+        return count < 0 ? publishEof() : count;
       }
     }
 
-    /**
-     * Decodes a raw block once, then serves bounded sequential windows from the owned heap copy.
-     */
-    private int readRawLz4(ByteBuffer destination) throws IOException {
-      if (!destination.hasRemaining()) return 0;
-      if (decodedRawLz4 == null) {
-        decodedRawLz4 =
-            decodeRawLz4(stored.offset(), stored.streamSize(), stored.metadata().decodedSize());
-      }
-      return copyDecoded(destination);
-    }
-
-    /**
-     * Serves the next bounded window of the decoded raw block into {@code destination}, which has
-     * room. Window copying is cursor logic, shared by General entries and DDS chunks.
-     *
-     * @return the bytes copied, or -1 once the decoded block is exhausted
-     */
-    private int copyDecoded(ByteBuffer destination) {
-      if (!decodedRawLz4.hasRemaining()) return -1;
-      int count = Math.min(destination.remaining(), decodedRawLz4.remaining());
-      ByteBuffer window = decodedRawLz4.slice();
-      window.limit(count);
-      destination.put(window);
-      decodedRawLz4.position(decodedRawLz4.position() + count);
-      return count;
-    }
-
-    /**
-     * Decodes one exact raw-LZ4 span into the heap credit owned by this content cursor. The raw
-     * codec is admitted at the archive's first raw decode and reused after; its whole-block working
-     * set is reserved for this call only and released on return, so a capability or capacity
-     * failure surfaces from {@code read()} at the entry.
-     */
-    private ByteBuffer decodeRawLz4(long offset, long streamSize, long decodedSize)
-        throws IOException {
-      AdmittedCodec.checkDecodeSize(stored.codec(), streamSize, decodedSize, payloadContext);
-      ByteBuffer decoded = ByteBuffer.allocate(Math.toIntExact(decodedSize));
-      Checkpoint interruption =
-          () -> {
-            if (Thread.currentThread().isInterrupted()) throw new ClosedByInterruptException();
-          };
-      // Admission, then interruption, then the charge: the order the self-reserving decoder kept,
-      // so a capability failure or an interrupt still wins over capacity exhaustion.
-      AdmittedCodec raw = admitted(stored.codec(), payloadContext);
-      interruption.check();
-      AdmittedCodec.Cost cost = raw.decodeCost(streamSize, decodedSize);
-      try (var lease = reserve(cost.heapBytes(), cost.nativeBytes(), payloadContext)) {
-        raw.decode(
-            (relative, bytes) ->
-                input.readExact(Math.addExact(offset, relative), bytes, payloadContext),
-            streamSize,
-            decodedSize,
-            (relative, bytes) -> {
-              if (relative != decoded.position())
-                throw payloadContext.failure(
-                    FailureKind.INTERNAL, "codec.nonsequential-output", null);
-              decoded.put(bytes);
-            },
-            interruption,
-            lease,
-            payloadContext);
-      }
-      return decoded.flip();
-    }
-
-    /**
-     * Streams the generated envelope, then each chunk through the module's codec: a packed raw-LZ4
-     * chunk decodes whole into the cursor's copy, and a packed zlib or a stored chunk streams
-     * through one live decoder on the cursor's credit. Only one chunk's state is live at a time.
-     */
-    private int readDds(ByteBuffer destination) throws IOException {
-      if (!destination.hasRemaining()) return 0;
-      if (position < stored.header().length) {
-        int count = (int) Math.min(destination.remaining(), stored.header().length - position);
-        destination.put(stored.header(), (int) position, count);
-        position += count;
-        return count;
-      }
-      while (chunkIndex < stored.chunks().size()) {
-        EntryMetadata.DdsChunk chunk = stored.chunks().get(chunkIndex);
-        if (chunk.packedSize() > 0 && stored.codec().decodesWholeBlocks()) {
-          if (decodedRawLz4 == null)
-            decodedRawLz4 =
-                decodeRawLz4(chunk.payloadOffset(), chunk.packedSize(), chunk.unpackedSize());
-          int count = copyDecoded(destination);
-          if (count >= 0) return count;
-          decodedRawLz4 = null;
-        } else {
-          // A stored chunk holds its unpacked bytes verbatim, whatever the entry's codec.
-          AdmittedCodec chunkCodec =
-              chunk.packedSize() > 0 ? codec : admitted(PayloadCodec.STORED, payloadContext);
-          synchronized (lifetime) {
-            // Decoder creation shares close's lock so parent close cannot miss new native state.
-            if (!open || closed) throw new AsynchronousCloseException();
-            if (decoder == null)
-              decoder =
-                  chunkCodec.decoder(
-                      (offset, bytes) ->
-                          input.readExact(
-                              Math.addExact(chunk.payloadOffset(), offset), bytes, payloadContext),
-                      chunk.packedSize(),
-                      chunk.unpackedSize(),
-                      credit,
-                      payloadContext);
-          }
-          int count = decoder.read(destination);
-          if (count >= 0) return count;
-          synchronized (lifetime) {
-            decoder.close();
-            decoder = null;
-          }
-        }
-        chunkIndex++;
-      }
-      return -1;
+    /** Releases this cursor's mode state and budget lease under {@link #lifetime}. */
+    private void release() {
+      open = false;
+      mode.release();
+      credit.close();
     }
 
     /**
@@ -692,12 +669,281 @@ public final class OwnedArchive implements OpenArchive {
     @Override
     public void close() {
       synchronized (lifetime) {
-        open = false;
         children.remove(this);
-        if (decoder != null) decoder.close();
-        decodedRawLz4 = null;
-        credit.close();
+        release();
       }
+    }
+  }
+
+  /**
+   * Per-mode sequential decode state owned by one {@link Content} cursor.
+   *
+   * <p>Every {@link #read} call runs under the owning cursor's {@code reads} lock and must never
+   * hold {@link #lifetime} across an input read or decode call. {@link #release} always runs under
+   * {@link #lifetime} from {@link Content#close()} or {@link OwnedArchive#close()}.
+   */
+  private sealed interface CursorMode permits StoredSpan, StreamingSpan, RawLz4Span, Dds {
+    /**
+     * Reads the next bounded window into {@code destination}, linearizing completion and terminal
+     * EOF evidence with close through {@code content}.
+     */
+    int read(Content content, ByteBuffer destination) throws IOException;
+
+    /**
+     * Releases any live decoder or decoded buffer owned by this mode; called under {@link
+     * #lifetime} and idempotent.
+     */
+    void release();
+  }
+
+  /** Copies bounded windows from an uncompressed single-span entry. */
+  private final class StoredSpan implements CursorMode {
+    private final StoredEntry.Span span;
+    private final IoContext payloadContext;
+    private long position;
+
+    private StoredSpan(StoredEntry.Span span, IoContext payloadContext) {
+      this.span = span;
+      this.payloadContext = payloadContext;
+    }
+
+    @Override
+    public int read(Content content, ByteBuffer destination) throws IOException {
+      int count =
+          (int)
+              Math.min(
+                  Math.min(destination.remaining(), ExactIo.WINDOW_BYTES),
+                  span.metadata().decodedSize() - position);
+      ByteBuffer window = destination.slice();
+      window.limit(count);
+      if (count > 0) {
+        input.readExact(Math.addExact(span.offset(), position), window, payloadContext);
+      }
+      synchronized (lifetime) {
+        // Completion and close share a linearization point even if the native read succeeded.
+        content.requireOpenForCompletion();
+        if (!destination.hasRemaining()) return 0;
+        if (count == 0) return content.publishEof();
+        position += count;
+        destination.position(destination.position() + count);
+        return count;
+      }
+    }
+
+    @Override
+    public void release() {
+      // Stored spans hold no decoder or decoded buffer beyond the cursor's base lease.
+    }
+  }
+
+  /** Streams one compressed single-span entry (zlib or versioned BSA LZ4 frame). */
+  private final class StreamingSpan implements CursorMode {
+    private PayloadDecoder decoder;
+
+    private StreamingSpan(
+        StoredEntry.Span span,
+        AdmittedCodec codec,
+        ResourceBudget.Lease credit,
+        IoContext payloadContext)
+        throws ArchiveException {
+      this.decoder =
+          codec.decoder(
+              (offset, bytes) ->
+                  input.readExact(Math.addExact(span.offset(), offset), bytes, payloadContext),
+              span.streamSize(),
+              span.metadata().decodedSize(),
+              credit,
+              payloadContext);
+    }
+
+    @Override
+    public int read(Content content, ByteBuffer destination) throws IOException {
+      PayloadDecoder current;
+      synchronized (lifetime) {
+        content.requireOpenForCompletion();
+        current = decoder;
+      }
+      return content.publishRead(current.read(destination));
+    }
+
+    @Override
+    public void release() {
+      if (decoder != null) {
+        decoder.close();
+        decoder = null;
+      }
+    }
+  }
+
+  /** Decodes a single raw-LZ4 span on first read and serves bounded windows from its heap copy. */
+  private final class RawLz4Span implements CursorMode {
+    private final StoredEntry.Span span;
+    private final IoContext payloadContext;
+    private ByteBuffer decoded;
+
+    private RawLz4Span(StoredEntry.Span span, IoContext payloadContext) {
+      this.span = span;
+      this.payloadContext = payloadContext;
+    }
+
+    @Override
+    public int read(Content content, ByteBuffer destination) throws IOException {
+      if (!destination.hasRemaining()) return content.publishRead(0);
+      ByteBuffer current;
+      synchronized (lifetime) {
+        content.requireOpenForCompletion();
+        current = decoded;
+      }
+      if (current == null) {
+        current =
+            decodeRawLz4(
+                content,
+                span.codec(),
+                span.offset(),
+                span.streamSize(),
+                span.metadata().decodedSize(),
+                payloadContext);
+        synchronized (lifetime) {
+          content.requireOpenForCompletion();
+          decoded = current;
+        }
+      }
+      return content.publishRead(copyDecoded(current, destination));
+    }
+
+    @Override
+    public void release() {
+      decoded = null;
+    }
+  }
+
+  /**
+   * Streams a generated DDS header followed by independently decoded texture chunks: packed raw-LZ4
+   * chunks decode whole into a per-chunk buffer, while packed zlib and stored chunks stream through
+   * one per-chunk decoder created and closed under {@link #lifetime}.
+   */
+  private final class Dds implements CursorMode {
+    private final StoredEntry.Dds entry;
+    private final AdmittedCodec codec;
+    private final ResourceBudget.Lease credit;
+    private final IoContext payloadContext;
+    private int headerPosition;
+    private int chunkIndex;
+    private PayloadDecoder decoder;
+    private ByteBuffer decodedRawLz4;
+
+    private Dds(
+        StoredEntry.Dds entry,
+        AdmittedCodec codec,
+        ResourceBudget.Lease credit,
+        IoContext payloadContext) {
+      this.entry = entry;
+      this.codec = codec;
+      this.credit = credit;
+      this.payloadContext = payloadContext;
+    }
+
+    @Override
+    public int read(Content content, ByteBuffer destination) throws IOException {
+      return content.publishRead(readDds(content, destination));
+    }
+
+    /** Serves header bytes first, then advances sequentially across texture chunks. */
+    private int readDds(Content content, ByteBuffer destination) throws IOException {
+      if (!destination.hasRemaining()) return 0;
+      byte[] header = entry.header();
+      if (headerPosition < header.length) {
+        int count = Math.min(destination.remaining(), header.length - headerPosition);
+        destination.put(header, headerPosition, count);
+        headerPosition += count;
+        return count;
+      }
+      List<EntryMetadata.DdsChunk> chunks = entry.chunks();
+      while (chunkIndex < chunks.size()) {
+        EntryMetadata.DdsChunk chunk = chunks.get(chunkIndex);
+        int count =
+            chunk.packedSize() > 0 && entry.codec().decodesWholeBlocks()
+                ? readRawChunk(content, chunk, destination)
+                : readStreamingChunk(content, chunk, destination);
+        if (count >= 0) return count;
+        chunkIndex++;
+      }
+      return -1;
+    }
+
+    /** Decodes one packed raw-LZ4 DDS chunk once and copies bounded windows until exhausted. */
+    private int readRawChunk(Content content, EntryMetadata.DdsChunk chunk, ByteBuffer destination)
+        throws IOException {
+      ByteBuffer current;
+      synchronized (lifetime) {
+        content.requireOpenForCompletion();
+        current = decodedRawLz4;
+      }
+      if (current == null) {
+        current =
+            decodeRawLz4(
+                content,
+                entry.codec(),
+                chunk.payloadOffset(),
+                chunk.packedSize(),
+                chunk.unpackedSize(),
+                payloadContext);
+        synchronized (lifetime) {
+          content.requireOpenForCompletion();
+          decodedRawLz4 = current;
+        }
+      }
+      int count = copyDecoded(current, destination);
+      if (count >= 0) return count;
+      synchronized (lifetime) {
+        decodedRawLz4 = null;
+        content.requireOpenForCompletion();
+      }
+      return -1;
+    }
+
+    /** Streams one packed zlib or stored DDS chunk through a live decoder guarded by lifetime. */
+    private int readStreamingChunk(
+        Content content, EntryMetadata.DdsChunk chunk, ByteBuffer destination) throws IOException {
+      // A stored chunk holds its unpacked bytes verbatim, whatever the entry's codec.
+      AdmittedCodec chunkCodec =
+          chunk.packedSize() > 0 ? codec : admitted(PayloadCodec.STORED, payloadContext);
+      PayloadDecoder current;
+      synchronized (lifetime) {
+        // Decoder creation shares close's lock so parent close cannot miss new native state.
+        content.requireOpenForCompletion();
+        if (decoder == null) {
+          decoder =
+              chunkCodec.decoder(
+                  (offset, bytes) ->
+                      input.readExact(
+                          Math.addExact(chunk.payloadOffset(), offset), bytes, payloadContext),
+                  chunk.packedSize(),
+                  chunk.unpackedSize(),
+                  credit,
+                  payloadContext);
+        }
+        current = decoder;
+      }
+      int count = current.read(destination);
+      if (count >= 0) return count;
+      synchronized (lifetime) {
+        if (decoder != null) {
+          decoder.close();
+          decoder = null;
+        }
+        content.requireOpenForCompletion();
+      }
+      return -1;
+    }
+
+    @Override
+    public void release() {
+      if (decoder != null) {
+        decoder.close();
+        decoder = null;
+      }
+      decodedRawLz4 = null;
     }
   }
 }

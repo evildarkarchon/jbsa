@@ -353,7 +353,7 @@ public final class IndexSession {
       throw context.failure(FailureKind.FORMAT, "io.index-record-mismatch", null);
     }
     ExactIo.end(offset, size, input.size(), context);
-    entries.add(new StoredEntry(metadata, offset, size, codec));
+    entries.add(new StoredEntry.Span(metadata, offset, size, codec));
   }
 
   /** Admits a generated DDS envelope followed by independently bounded texture chunks. */
@@ -379,15 +379,13 @@ public final class IndexSession {
     if (decoded != metadata.decodedSize())
       throw context.failure(FailureKind.FORMAT, "io.index-record-mismatch", null);
     entries.add(
-        new StoredEntry(
+        new StoredEntry.Dds(
             metadata,
-            0,
-            0,
+            header,
+            chunks,
             chunks.stream().anyMatch(c -> c.packedSize() != 0)
                 ? compressedCodec
-                : PayloadCodec.STORED,
-            header.clone(),
-            List.copyOf(chunks)));
+                : PayloadCodec.STORED));
   }
 
   /**
