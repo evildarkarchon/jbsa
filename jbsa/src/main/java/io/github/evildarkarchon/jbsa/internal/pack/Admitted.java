@@ -47,6 +47,16 @@ public interface Admitted<K> {
   }
 
   /**
+   * Returns the family's readback policy, or empty when the family does not read its staged parts
+   * back before publication. The pipeline performs the reopen, full decode, reader credit
+   * reservation, and codec costing (ADR-0003); this only names the diagnostic for a nonconforming
+   * part.
+   */
+  default Optional<Readback> readback() {
+    return Optional.empty();
+  }
+
+  /**
    * Applies post-plan per-entry rules and returns every source in the family's output order.
    *
    * @param sources the complete source plan in Logical Plan Order
@@ -67,23 +77,6 @@ public interface Admitted<K> {
    */
   default void checkStored(Planned<K> entry, IoContext processing) throws ArchiveException {
     // Most families have no stored-size rule beyond the per-part layout checks.
-  }
-
-  /**
-   * Returns how to validate one staged part after its handle closes, or null when the family does
-   * not read its output back. The pipeline performs the reopen and full decode; this only states
-   * the credits it needs and the diagnostic for a nonconforming part.
-   *
-   * <p>It declares only family knowledge (ADR-0003): which Payload Codecs the reader decodes and
-   * the sizes of the largest block it decodes whole, never a codec cost. The pipeline costs those
-   * codecs from the ones pack admission pinned, so the adapter never resolves a provider itself.
-   *
-   * @param part the part's entries, in output order, with their exact stored sizes and, for a
-   *     family that shares across the archive set, their resolved {@link Planned#segments()}
-   * @param layout the value {@link #layout} returned for this part
-   */
-  default Readback readback(List<Planned<K>> part, Layout layout) {
-    return null;
   }
 
   /**
@@ -374,39 +367,16 @@ public interface Admitted<K> {
   }
 
   /**
-   * How the pipeline validates one staged part: it admits these credits, plus the declared codecs'
-   * cost ({@link Codecs#readbackCost}), against the operation budget, reopens the part, requires a
-   * CONFORMING assessment, and decodes every entry.
+   * Family readback policy: when present, the pipeline admits reader and codec credits ({@link
+   * PartStaging} and {@link Codecs}), reopens each staged part, requires a CONFORMING assessment,
+   * and decodes every entry before publication.
    *
    * @param nonconformingId the INTERNAL diagnostic for a part that reopens as nonconforming
-   * @param heapBytes the reader's peak heap besides its codec, including one 64 KiB decode window
-   * @param nativeBytes the reader's peak native memory besides its codec
-   * @param handles the file handles the reader holds
-   * @param decodes the Payload Codecs the reader may decode while validating the part
-   * @param largestStoredBlock the largest stored size of any block the reader decodes whole ({@link
-   *     PayloadCodec#decodesWholeBlocks}); zero when it decodes none
-   * @param largestDecodedBlock the largest decoded size of any such block, which also bounds the
-   *     decoded copy the reader holds; zero when it decodes none. The two maxima may come from
-   *     different blocks, which can only overstate a cost that grows with both sizes.
    */
-  record Readback(
-      String nonconformingId,
-      long heapBytes,
-      long nativeBytes,
-      long handles,
-      Set<PayloadCodec> decodes,
-      long largestStoredBlock,
-      long largestDecodedBlock) {
-    /** Requires the identifier and codecs, copies the codecs, and rejects negative credits. */
+  record Readback(String nonconformingId) {
+    /** Requires the nonconforming diagnostic identifier. */
     public Readback {
       Objects.requireNonNull(nonconformingId, "nonconformingId");
-      decodes = Set.copyOf(decodes);
-      if (heapBytes < 0
-          || nativeBytes < 0
-          || handles < 0
-          || largestStoredBlock < 0
-          || largestDecodedBlock < 0)
-        throw new IllegalArgumentException("Negative readback credit");
     }
   }
 

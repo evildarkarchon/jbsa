@@ -65,7 +65,9 @@ final class StreamedEmitter {
                   stream(admitted, part, layout, output, firstOrdinal, run, windows);
                   completed.add(PartStaging.archivePart(request, number, output, part));
                 },
-                admitted.readback(part, layout),
+                admitted.readback(),
+                part,
+                layout,
                 run));
         nextOrdinal += part.size();
       }
