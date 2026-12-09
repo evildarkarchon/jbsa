@@ -146,6 +146,191 @@ final class ParallelExtractTest {
         report.assessment().orElseThrow().extent());
   }
 
+  /**
+   * Parallel FO4 General BA2 zlib extraction decodes compressed entries concurrently across
+   * multiple workers and matches sequential extraction byte-for-byte and in all public evidence.
+   */
+  @Test
+  void parallelZlibExtractionDecodesConcurrentlyAndMatchesSequential() throws Exception {
+    List<PackSource> sources = new ArrayList<>();
+    for (int index = 0; index < 8; index++) {
+      byte[] payload = variedCompressible(2 * 1024 * 1024, index);
+      sources.add(
+          new PackSource.GeneratedEntry(
+              "Data/Zlib" + index + ".bin",
+              payload.length,
+              () -> Channels.newChannel(new ByteArrayInputStream(payload))));
+    }
+    Path archive = directory.resolve("parallel-zlib.ba2");
+    PackRequest standard =
+        PackRequest.standard(
+            archive,
+            ArchiveFamily.FO4_GENERAL_BA2,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(1)),
+                Optional.of(Ba2Subtype.GNRL),
+                OptionalLong.empty()),
+            sources,
+            Optional.empty());
+    BethesdaArchives.standard()
+        .pack(withOptions(standard, PackOptions.Compression.ZLIB, 4), OperationControl.standard());
+
+    assertConcurrentParallelEquivalence(archive, "zlib", 4);
+  }
+
+  /**
+   * Parallel SSE BSA 0x69 LZ4 frame extraction with more than 3 workers exceeds OwnedArchive's
+   * native decode ceiling (~32 MiB), exercising credit contention and wakeup while decoding
+   * concurrently and matching sequential extraction identically.
+   */
+  @Test
+  void parallelBsaLz4FrameExtractionExceedsNativeCeilingAndMatchesSequential() throws Exception {
+    List<PackSource> sources = new ArrayList<>();
+    for (int index = 0; index < 12; index++) {
+      byte[] payload = variedCompressible(2 * 1024 * 1024, index + 100);
+      sources.add(
+          new PackSource.GeneratedEntry(
+              "meshes/entry" + index + ".bin",
+              payload.length,
+              () -> Channels.newChannel(new ByteArrayInputStream(payload))));
+    }
+    Path archive = directory.resolve("parallel-sse-lz4.bsa");
+    PackRequest standard =
+        PackRequest.standard(
+            archive,
+            ArchiveFamily.SSE_BSA,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(0x69)), Optional.empty(), OptionalLong.empty()),
+            sources,
+            Optional.empty());
+    BethesdaArchives.standard()
+        .pack(
+            withOptions(standard, PackOptions.Compression.LZ4_FRAME, 4),
+            OperationControl.standard());
+
+    assertConcurrentParallelEquivalence(archive, "bsa-lz4-frame", 6);
+  }
+
+  /**
+   * Parallel Starfield General raw-LZ4 extraction decodes concurrently and matches sequential
+   * extraction across both small entries and large entries whose raw decode costs contend for
+   * native capacity.
+   */
+  @Test
+  void parallelStarfieldGeneralRawLz4ExtractionMatchesSequential() throws Exception {
+    // 1. Small entries that fit concurrently under OwnedArchive's budget.
+    List<PackSource> smallSources = new ArrayList<>();
+    for (int index = 0; index < 24; index++) {
+      byte[] payload = fastCompressible(512 * 1024, "sf-s-" + index + ":");
+      smallSources.add(
+          new PackSource.GeneratedEntry(
+              "Data/Small" + index + ".bin",
+              payload.length,
+              () -> Channels.newChannel(new ByteArrayInputStream(payload))));
+    }
+    Path smallArchive = directory.resolve("starfield-general-small.ba2");
+    PackRequest smallBase =
+        PackRequest.standard(
+            smallArchive,
+            ArchiveFamily.STARFIELD_GENERAL_BA2,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(3)), Optional.of(Ba2Subtype.GNRL), OptionalLong.of(3)),
+            smallSources,
+            Optional.empty());
+    BethesdaArchives.standard()
+        .pack(
+            withOptions(smallBase, PackOptions.Compression.LZ4_RAW, 4),
+            OperationControl.standard());
+    assertConcurrentParallelEquivalence(smallArchive, "sf-general-small", 4);
+
+    // 2. Large 12 MiB entries: 4 workers exceed the ~32 MiB native ceiling (2 fit concurrently
+    // while 2 contend) and coordinate cleanly across multiple waves.
+    List<PackSource> largeSources = new ArrayList<>();
+    for (int index = 0; index < 6; index++) {
+      byte[] payload = fastCompressible(12 * 1024 * 1024, "sf-l-" + index + ":");
+      largeSources.add(
+          new PackSource.GeneratedEntry(
+              "Data/Large" + index + ".bin",
+              payload.length,
+              () -> Channels.newChannel(new ByteArrayInputStream(payload))));
+    }
+    Path largeArchive = directory.resolve("starfield-general-large.ba2");
+    PackRequest largeBase =
+        PackRequest.standard(
+            largeArchive,
+            ArchiveFamily.STARFIELD_GENERAL_BA2,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(3)), Optional.of(Ba2Subtype.GNRL), OptionalLong.of(3)),
+            largeSources,
+            Optional.empty());
+    BethesdaArchives.standard()
+        .pack(
+            withOptions(largeBase, PackOptions.Compression.LZ4_RAW, 1),
+            OperationControl.standard());
+    assertConcurrentParallelEquivalence(largeArchive, "sf-general-large", 4);
+  }
+
+  /**
+   * Parallel Starfield DX10 DDS raw-LZ4 extraction decodes concurrently and matches sequential
+   * extraction across both small textures and large multi-mip textures that contend for decode
+   * capacity.
+   */
+  @Test
+  void parallelStarfieldDdsRawLz4ExtractionMatchesSequential() throws Exception {
+    // 1. Small parallel raw-LZ4 DDS textures (512x512 2-mip BC1 = 160 KiB each).
+    List<PackSource> smallSources = new ArrayList<>();
+    int smallPayload = (512 / 4) * (512 / 4) * 8 + (256 / 4) * (256 / 4) * 8;
+    for (int index = 0; index < 24; index++) {
+      byte[] dds = distinctBc1(512, 512, 2, smallPayload, index);
+      smallSources.add(
+          new PackSource.GeneratedEntry(
+              "Textures/Small" + index + ".dds",
+              dds.length,
+              () -> Channels.newChannel(new ByteArrayInputStream(dds))));
+    }
+    Path smallArchive = directory.resolve("starfield-dds-small.ba2");
+    PackRequest smallBase =
+        PackRequest.standard(
+            smallArchive,
+            ArchiveFamily.STARFIELD_DDS_BA2,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(3)), Optional.of(Ba2Subtype.DX10), OptionalLong.of(3)),
+            smallSources,
+            Optional.of(DdsTarget.PC));
+    BethesdaArchives.standard()
+        .pack(
+            withOptions(smallBase, PackOptions.Compression.LZ4_RAW, 4),
+            OperationControl.standard());
+    assertConcurrentParallelEquivalence(smallArchive, "sf-dds-small", 4);
+
+    // 2. Large 4096x4096 2-mip BC1 textures (8 MiB + 2 MiB chunks): 5 workers contend on the
+    // ~32 MiB native ceiling across multi-chunk DDS entries while up to 3 decode concurrently.
+    List<PackSource> largeSources = new ArrayList<>();
+    int largePayload = (4096 / 4) * (4096 / 4) * 8 + (2048 / 4) * (2048 / 4) * 8;
+    for (int index = 0; index < 6; index++) {
+      byte[] dds = distinctBc1(4096, 4096, 2, largePayload, index);
+      largeSources.add(
+          new PackSource.GeneratedEntry(
+              "Textures/Large" + index + ".dds",
+              dds.length,
+              () -> Channels.newChannel(new ByteArrayInputStream(dds))));
+    }
+    Path largeArchive = directory.resolve("starfield-dds-large.ba2");
+    PackRequest largeBase =
+        PackRequest.standard(
+            largeArchive,
+            ArchiveFamily.STARFIELD_DDS_BA2,
+            new ArchiveEncoding(
+                Optional.of(new WireVersion(3)), Optional.of(Ba2Subtype.DX10), OptionalLong.of(3)),
+            largeSources,
+            Optional.of(DdsTarget.PC));
+    BethesdaArchives.standard()
+        .pack(
+            withOptions(largeBase, PackOptions.Compression.LZ4_RAW, 1),
+            OperationControl.standard());
+    assertConcurrentParallelEquivalence(largeArchive, "sf-dds-large", 5);
+  }
+
   /** Cancellation while a worker is active drains it and removes private staging before return. */
   @Test
   void cancellationDuringWorkerReadSettlesBeforeReturn() throws Exception {
@@ -639,5 +824,158 @@ final class ParallelExtractTest {
         DiagnosticPolicy.standard(),
         new WorkerSelection.UpTo(workers),
         OpenOptions.standard());
+  }
+
+  /** Applies explicit compression and worker count without changing other pack policies. */
+  private static PackRequest withOptions(
+      PackRequest base, PackOptions.Compression compression, long workers) {
+    return new PackRequest(
+        base.destination(),
+        base.family(),
+        base.encoding(),
+        base.compatibilityProfile(),
+        base.sources(),
+        base.targetPolicy(),
+        base.diagnosticPolicy(),
+        base.resourceLimits(),
+        new WorkerSelection.UpTo(workers),
+        new PackOptions(
+            List.of(),
+            compression,
+            false,
+            new PackOptions.Splitting.UpToBytes(0),
+            FlagSelection.AUTOMATIC,
+            FlagSelection.AUTOMATIC),
+        base.ddsTarget());
+  }
+
+  /**
+   * Verifies that parallel extraction with {@code workers} produces identical bytes, Archive
+   * Assessment, Validation Extent, Conformance Diagnostics, ProgressSnapshots, and Artifacts as
+   * sequential extraction, while observing real concurrent decoding ({@code >= 2} workers inside
+   * {@code OwnedArchive$Content.read}) on multi-core hosts.
+   */
+  private void assertConcurrentParallelEquivalence(Path archive, String label, int workers)
+      throws Exception {
+    Path sequential = directory.resolve(label + "-sequential");
+    Path parallel = directory.resolve(label + "-parallel");
+    List<ProgressSnapshot> oneProgress = new ArrayList<>();
+    List<ProgressSnapshot> parallelProgress = new ArrayList<>();
+
+    OperationReport one =
+        BethesdaArchives.standard()
+            .extract(
+                request(archive, sequential, 1),
+                new OperationControl(oneProgress::add, () -> false));
+
+    AtomicInteger peakConcurrent = new AtomicInteger();
+    AtomicBoolean sampling = new AtomicBoolean(true);
+    Thread sampler =
+        Thread.ofPlatform()
+            .daemon(true)
+            .start(
+                () -> {
+                  while (sampling.get()) {
+                    int active = activeContentReaders();
+                    peakConcurrent.accumulateAndGet(active, Math::max);
+                    Thread.onSpinWait();
+                  }
+                });
+    OperationReport multi;
+    try {
+      multi =
+          BethesdaArchives.standard()
+              .extract(
+                  request(archive, parallel, workers),
+                  new OperationControl(
+                      snapshot -> {
+                        parallelProgress.add(snapshot);
+                        peakConcurrent.accumulateAndGet(activeContentReaders(), Math::max);
+                      },
+                      () -> false));
+    } finally {
+      sampling.set(false);
+      sampler.join(5000);
+    }
+
+    List<EntryMetadata> entries = BethesdaArchives.standard().inspect(archive).entries();
+    Set<Long> expectedOrdinals = new java.util.HashSet<>();
+    for (EntryMetadata entry : entries) {
+      expectedOrdinals.add(entry.ordinal());
+      String relativeName = entry.displayName().replace('\\', '/');
+      assertArrayEquals(
+          Files.readAllBytes(sequential.resolve(relativeName)),
+          Files.readAllBytes(parallel.resolve(relativeName)),
+          relativeName);
+    }
+    assertEquals(
+        new ValidationExtent.Payloads(expectedOrdinals), multi.assessment().orElseThrow().extent());
+    assertEquals(one.assessment(), multi.assessment());
+    assertEquals(one.diagnostics(), multi.diagnostics());
+    assertEquals(oneProgress, parallelProgress);
+    assertEquals(relative(sequential, one.artifacts()), relative(parallel, multi.artifacts()));
+    if (Runtime.getRuntime().availableProcessors() >= 2) {
+      assertTrue(
+          peakConcurrent.get() >= 2,
+          "expected >= 2 concurrent " + label + " decoders, observed " + peakConcurrent.get());
+    }
+  }
+
+  /** Counts named extraction workers actively reading decoded content past admission. */
+  private static int activeContentReaders() {
+    int count = 0;
+    for (var entry : Thread.getAllStackTraces().entrySet()) {
+      Thread thread = entry.getKey();
+      if (!thread.isAlive()
+          || !thread.getName().startsWith("jbsa-extract-")
+          || !thread.getName().contains("-worker-")) {
+        continue;
+      }
+      for (StackTraceElement frame : entry.getValue()) {
+        if (frame.getClassName().endsWith("OwnedArchive$Content")
+            && frame.getMethodName().equals("read")) {
+          count++;
+          break;
+        }
+      }
+    }
+    return count;
+  }
+
+  /** Produces semi-compressible distinct bytes that exercise real zlib decoding work. */
+  private static byte[] variedCompressible(int size, int seed) {
+    byte[] data = new byte[size];
+    var random = new java.util.SplittableRandom(138L + seed * 31L);
+    byte[] phrase = new byte[512];
+    int offset = 0;
+    while (offset < size) {
+      random.nextBytes(phrase);
+      for (int repeat = 0; repeat < 4 && offset < size; repeat++) {
+        int count = Math.min(phrase.length, size - offset);
+        System.arraycopy(phrase, 0, data, offset, count);
+        offset += count;
+      }
+    }
+    return data;
+  }
+
+  /** Produces fast-compressing distinct bytes for raw-LZ4 and BSA-LZ4 tests. */
+  private static byte[] fastCompressible(int size, String prefix) {
+    byte[] pattern = prefix.getBytes(StandardCharsets.US_ASCII);
+    byte[] data = new byte[size];
+    for (int index = 0; index < size; index++) {
+      data[index] = pattern[index % pattern.length];
+    }
+    return data;
+  }
+
+  /** Produces a distinct compressible BC1 DDS texture per {@code variant}. */
+  private static byte[] distinctBc1(int width, int height, int mips, int payloadSize, int variant) {
+    byte[] dds = DdsBa2PackTest.bc1(width, height, mips, payloadSize);
+    byte salt = (byte) (variant * 17 + 1);
+    for (int index = 128; index < dds.length; index++) {
+      dds[index] = (byte) (dds[index] ^ salt);
+    }
+    return dds;
   }
 }

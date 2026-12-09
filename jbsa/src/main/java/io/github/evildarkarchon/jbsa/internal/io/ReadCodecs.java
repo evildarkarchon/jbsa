@@ -16,8 +16,9 @@ import java.util.Map;
  * next payload that needs the codec admits it again and its failure names that payload's location,
  * as every failure did before the codec was cached.
  *
- * <p>Not thread-safe: {@link IndexSession} confines it to the opening thread, and {@link
- * OwnedArchive} guards it with its lifetime lock.
+ * <p>Not thread-safe: {@link IndexSession} confines the instance to the opening thread during index
+ * loading and hands that same instance to {@link OwnedArchive}, which guards it with its lifetime
+ * lock.
  */
 final class ReadCodecs {
   private final Map<PayloadCodec, AdmittedCodec> admitted = new EnumMap<>(PayloadCodec.class);

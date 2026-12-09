@@ -102,4 +102,39 @@ final class ArchiveInputTest {
     assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
     assertEquals(OptionalLong.of(6), diagnostic.location().entryOrdinal());
   }
+
+  /**
+   * Positional reads with an explicit entry context structure faults directly at that context's
+   * operation, phase, ordinal, entry name, and role slot.
+   */
+  @Test
+  void readExactWithExplicitContextStructuresFaultsAtThatLocation() throws Exception {
+    Path file = Files.write(directory.resolve("entry.bin"), new byte[] {1, 2}).toAbsolutePath();
+    IoContext destination = IoContext.destination(file, Operation.PACK);
+    IoContext entry =
+        new IoContext(
+            IoContext.Role.DESTINATION,
+            Optional.of(file),
+            Optional.of("Data\\Entry.bin"),
+            Operation.PACK,
+            OperationPhase.PROCESSING,
+            OptionalLong.of(5));
+    try (ArchiveInput input = ArchiveInput.open(destination)) {
+      ArchiveException failure =
+          assertThrows(
+              ArchiveException.class, () -> input.readExact(1, ByteBuffer.allocate(4), entry));
+      assertEquals(FailureKind.FORMAT, failure.kind());
+      assertEquals(OperationPhase.PROCESSING, failure.primaryFailure().phase());
+      assertEquals(OptionalLong.of(5), failure.primaryFailure().ordinal());
+      DiagnosticLocation location = failure.primaryFailure().location().orElseThrow();
+      assertEquals(Optional.empty(), location.archive());
+      assertEquals(Optional.of(file), location.artifact());
+      assertEquals(OptionalLong.of(5), location.entryOrdinal());
+      assertEquals(Optional.of("Data\\Entry.bin"), location.entryName());
+      Diagnostic diagnostic = failure.diagnostics().getFirst();
+      assertEquals(Operation.PACK, diagnostic.operation());
+      assertEquals(OperationPhase.PROCESSING, diagnostic.phase());
+      assertEquals(location, diagnostic.location());
+    }
+  }
 }

@@ -102,7 +102,15 @@ public final class ArchiveInput implements AutoCloseable {
 
   /** Reads a checked input span exactly; channel lifetime exceptions remain unwrapped. */
   public void readExact(long offset, ByteBuffer destination) throws IOException {
-    ExactIo.read(channel, size, offset, destination, context);
+    readExact(offset, destination, context);
+  }
+
+  /**
+   * Reads a checked input span exactly, structuring faults at {@code location}; channel lifetime
+   * exceptions remain unwrapped.
+   */
+  void readExact(long offset, ByteBuffer destination, IoContext location) throws IOException {
+    ExactIo.read(channel, size, offset, destination, location);
   }
 
   /** Observes whether a direct interruption or explicit close invalidated the shared channel. */

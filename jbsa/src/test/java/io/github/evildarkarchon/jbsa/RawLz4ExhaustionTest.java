@@ -169,6 +169,16 @@ final class RawLz4ExhaustionTest {
     assertOutcome("read-dds-limit", READ_HEAP_MIB, true, readDdsLimit("PORTABLE"));
   }
 
+  /**
+   * Parallel extraction of four 16 MiB raw-LZ4 entries under a tight 256 MiB heap (64 MiB internal
+   * heap ceiling) and the portable provider completes without two-phase reservation deadlock.
+   */
+  @Test
+  void parallelRawLz4ExtractionAvoidsTwoPhaseDeadlockUnderTightPortableHeap() throws Exception {
+    assertOutcome(
+        "extract-parallel-raw-lz4-tight-heap", READ_HEAP_MIB, true, "PROVIDER PORTABLE", "OK");
+  }
+
   /** Expected lines of the scratch breach; the budget's preflight context locates it. */
   private static String[] packScratch(String provider) {
     return new String[] {
@@ -182,15 +192,15 @@ final class RawLz4ExhaustionTest {
     };
   }
 
-  /** Expected lines of the General decoded-ceiling breach, at the entry without its name. */
+  /** Expected lines of the General decoded-ceiling breach, located at the named entry. */
   private static String[] readGeneralLimit(String provider) {
     return new String[] {
       "PROVIDER " + provider,
       "FAILURE POLICY",
       "PRIMARY POLICY PROCESSING ordinal=0 id=operation.resource-limit"
-          + " [archive=general.ba2 entry=0 name=- field=- span=- artifact=-]",
+          + " [archive=general.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-]",
       "DIAGNOSTIC operation.resource-limit ERROR READ_CONTENT PROCESSING"
-          + " [archive=general.ba2 entry=0 name=- field=- span=- artifact=-]"
+          + " [archive=general.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-]"
           + " {ceiling=999,field=maxDecodedBytes,observed=1000}"
     };
   }
@@ -201,9 +211,9 @@ final class RawLz4ExhaustionTest {
       "PROVIDER " + provider,
       "FAILURE POLICY",
       "PRIMARY POLICY PROCESSING ordinal=0 id=io.resource-capacity"
-          + " [archive=declared.ba2 entry=0 name=- field=- span=- artifact=-]",
+          + " [archive=declared.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-]",
       "DIAGNOSTIC io.resource-capacity ERROR READ_CONTENT PROCESSING"
-          + " [archive=declared.ba2 entry=0 name=- field=- span=- artifact=-] {}"
+          + " [archive=declared.ba2 entry=0 name=Data\\Entry.bin field=- span=- artifact=-] {}"
     };
   }
 
@@ -215,9 +225,9 @@ final class RawLz4ExhaustionTest {
       "PROVIDER " + provider,
       "FAILURE POLICY",
       "PRIMARY POLICY PROCESSING ordinal=0 id=operation.resource-limit"
-          + " [archive=dds.ba2 entry=0 name=- field=- span=- artifact=-]",
+          + " [archive=dds.ba2 entry=0 name=Textures\\Example.dds field=- span=- artifact=-]",
       "DIAGNOSTIC operation.resource-limit ERROR READ_CONTENT PROCESSING"
-          + " [archive=dds.ba2 entry=0 name=- field=- span=- artifact=-]"
+          + " [archive=dds.ba2 entry=0 name=Textures\\Example.dds field=- span=- artifact=-]"
           + " {ceiling=2175,field=maxDecodedBytes,observed=2176}"
     };
   }

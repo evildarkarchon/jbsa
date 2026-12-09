@@ -5,8 +5,6 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.util.*;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.locks.LockSupport;
 
 /** Selected-entry extraction through shared validated-path staging and publication semantics. */
 public final class ArchiveExtractor {
@@ -43,12 +41,12 @@ public final class ArchiveExtractor {
       throws IOException {
     operation.begin();
     WorkerSelection.UpTo selectedWorkers = WorkerLimits.snapshot(request.workerSelection());
-    OpenArchive archive =
+    OwnedArchive archive =
         ArchiveReaders.open(
             request.source(), request.openOptions(), Operation.EXTRACT, request.diagnosticPolicy());
     resources.register(archive::close, context);
     operation.assessment(archive.inspection().assessment());
-    OpenArchive source = archive;
+    OwnedArchive source = archive;
     Set<Long> requested =
         request.entries() instanceof EntrySelection.Ordinals selection
             ? new HashSet<>(selection.ordinals())
@@ -78,19 +76,17 @@ public final class ArchiveExtractor {
     }
     Set<Long> validated = new TreeSet<>();
     List<PublicationTransaction.Entry> entries = new ArrayList<>();
-    // The opened archive's native budget admits one decoder. Stored entries still run freely.
-    Semaphore compressedDecoder = new Semaphore(1, true);
     for (ArchiveEntry entry : selected) {
       // Every checkpoint, failure, and Artifact is located by the archive entry ordinal, which
       // differs from the selection position for a sparse selection.
-      IoContext entryContext =
-          context.at(OperationPhase.PROCESSING, OptionalLong.of(entry.metadata().ordinal()));
+      long ordinal = entry.metadata().ordinal();
+      IoContext entryContext = context.at(OperationPhase.PROCESSING, OptionalLong.of(ordinal));
       entries.add(
           new PublicationTransaction.Entry(
               entry.metadata().displayName(),
-              output -> copy(entry, output, compressedDecoder, entryContext),
+              output -> copy(source, ordinal, output, entryContext),
               entry.metadata().decodedSize(),
-              entry.metadata().ordinal()));
+              ordinal));
     }
     var plan =
         new PublicationTransaction.Plan.Extraction(
@@ -149,46 +145,34 @@ public final class ArchiveExtractor {
    * @param sourceContext PROCESSING at the entry's archive entry ordinal
    */
   private static void copy(
-      ArchiveEntry entry,
+      OwnedArchive archive,
+      long ordinal,
       PublicationTransaction.StagedFile output,
-      Semaphore compressedDecoder,
       IoContext sourceContext)
       throws IOException {
-    boolean compressed = requiresDecoder(entry.metadata());
-    if (compressed) {
-      // The source archive admits one native decoder, so waiting workers poll the stop state.
-      while (!compressedDecoder.tryAcquire()) {
-        output.checkpointWork();
-        LockSupport.parkNanos(1_000_000L);
-      }
-    }
+    EntryContent content;
     try {
-      EntryContent content;
-      try {
-        content = entry.openContent();
-      } catch (IOException failure) {
-        throw sourceContext.structure(failure);
-      }
-      try (SourceContent release = () -> closeContent(content, sourceContext)) {
-        ByteBuffer window = ByteBuffer.allocate(65536);
-        long position = 0;
-        while (true) {
-          output.checkpointWork();
-          int count;
-          try {
-            count = content.read(window);
-          } catch (IOException failure) {
-            throw sourceContext.structure(failure);
-          }
-          if (count < 0) break;
-          window.flip();
-          output.write(position, window);
-          position += count;
-          window.clear();
+      content = archive.openContent(ordinal, output::checkpointWork);
+    } catch (IOException failure) {
+      throw sourceContext.structure(failure);
+    }
+    try (SourceContent release = () -> closeContent(content, sourceContext)) {
+      ByteBuffer window = ByteBuffer.allocate(65536);
+      long position = 0;
+      while (true) {
+        output.checkpointWork();
+        int count;
+        try {
+          count = content.read(window);
+        } catch (IOException failure) {
+          throw sourceContext.structure(failure);
         }
+        if (count < 0) break;
+        window.flip();
+        output.write(position, window);
+        position += count;
+        window.clear();
       }
-    } finally {
-      if (compressed) compressedDecoder.release();
     }
   }
 
@@ -208,16 +192,5 @@ public final class ArchiveExtractor {
     /** Closes the content, reporting an unstructured failure as SOURCE. */
     @Override
     void close() throws IOException;
-  }
-
-  /** Identifies payloads that may reserve the opened archive's sole native decoder capacity. */
-  private static boolean requiresDecoder(EntryMetadata metadata) {
-    return switch (metadata.facts()) {
-      case EntryMetadata.Tes3 ignored -> false;
-      case EntryMetadata.VersionedBsa bsa -> bsa.compressed();
-      case EntryMetadata.GeneralBa2 general -> general.packedSize() != 0;
-      case EntryMetadata.DdsBa2 dds ->
-          dds.chunks().stream().anyMatch(chunk -> chunk.packedSize() != 0);
-    };
   }
 }

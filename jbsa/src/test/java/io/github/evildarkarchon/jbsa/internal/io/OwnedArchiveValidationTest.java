@@ -105,6 +105,9 @@ final class OwnedArchiveValidationTest {
       assertEquals(Operation.READ_CONTENT, capacity.operation());
       assertEquals(OperationPhase.PROCESSING, capacity.phase());
       assertEquals(0, capacity.location().entryOrdinal().orElseThrow());
+      assertEquals(Optional.of("/unsafe"), capacity.location().entryName());
+      assertEquals(
+          Optional.of("/unsafe"), failure.primaryFailure().location().orElseThrow().entryName());
     }
   }
 
