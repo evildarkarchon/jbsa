@@ -1090,6 +1090,91 @@ class MainTest {
     assertTrue(Files.notExists(emptyArchive));
   }
 
+  /** Safe pack selects UnusableSources.FAIL; bsarch-1.0/v1 selects UnusableSources.OMIT. */
+  @Test
+  void packOptionsUnusableSourcesFollowsProfileSelection() {
+    assertEquals(
+        PackOptions.UnusableSources.FAIL,
+        parseValid(new String[] {"pack", "source", "archive.bsa", "-tes3"})
+            .packOptions()
+            .unusableSources());
+    assertEquals(
+        PackOptions.UnusableSources.OMIT,
+        parseValid(
+                new String[] {
+                  "--compatibility-profile=bsarch-1.0/v1", "pack", "source", "archive.bsa", "-tes3"
+                })
+            .packOptions()
+            .unusableSources());
+  }
+
+  /**
+   * Profiled CLI pack relies on library PathIdentity and single-pass archive admission, omitting
+   * Windows junctions and repacking Starfield version 3 zlib-fallback archive sources.
+   */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void profileOmitsWindowsJunctionAndRepacksStarfieldV3ZlibFallback() throws Exception {
+    Path junctionTarget = Files.createDirectory(temporary.resolve("cli-junction-target"));
+    Files.writeString(junctionTarget.resolve("from-junction.txt"), "junction");
+    Path junction = temporary.resolve("cli-junction");
+    Process mklink =
+        new ProcessBuilder(
+                "cmd.exe", "/c", "mklink", "/J", junction.toString(), junctionTarget.toString())
+            .redirectErrorStream(true)
+            .start();
+    String mklinkOutput =
+        new String(mklink.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertEquals(0, mklink.waitFor(), mklinkOutput);
+    try {
+      Path valid = Files.createDirectory(temporary.resolve("cli-valid-after-junction"));
+      Files.writeString(valid.resolve("kept.txt"), "kept");
+      Path junctionArchive = temporary.resolve("junction-omitted.bsa");
+      Result junctionPacked =
+          run(
+              "--compatibility-profile=bsarch-1.0/v1",
+              "pack",
+              junction + "+" + valid,
+              junctionArchive.toString(),
+              "-tes3");
+      assertEquals(0, junctionPacked.status(), junctionPacked.output() + junctionPacked.error());
+      Result listed = run(junctionArchive.toString(), "-list");
+      assertEquals(0, listed.status(), listed.error());
+      assertTrue(listed.output().contains("Entries: 1"), listed.output());
+      assertTrue(listed.output().contains("kept.txt"), listed.output());
+      assertFalse(listed.output().contains("from-junction.txt"), listed.output());
+    } finally {
+      Files.deleteIfExists(junction);
+    }
+
+    Path sf3Fallback =
+        Files.write(
+            temporary.resolve("cli-sf3-fallback.ba2"),
+            java.util.HexFormat.of()
+                .parseHex(
+                    ("42544458 03000000 474e524c 01000000 5400000000000000 0100000000000000 02000000 "
+                            + "7400bca3 74787400 ce51b53a 00011000 4800000000000000 0c000000 01000000 0df0adba "
+                            + "78da010100feff0700080008 0700 612f622e747874")
+                        .replace(" ", "")));
+    Path repacked = temporary.resolve("cli-repacked-sf3.bsa");
+    Result repackedResult =
+        run(
+            "--compatibility-profile=bsarch-1.0/v1",
+            "pack",
+            sf3Fallback.toString(),
+            repacked.toString(),
+            "-tes3");
+    assertEquals(0, repackedResult.status(), repackedResult.output() + repackedResult.error());
+    assertTrue(
+        repackedResult.output().contains("Warning: [ba2.sf3-zlib-fallback]"),
+        repackedResult.output());
+    Path extracted = Files.createDirectory(temporary.resolve("cli-repacked-sf3-out"));
+    Result unpacked = run("unpack", repacked.toString(), extracted.toString(), "--no-progress");
+    assertEquals(0, unpacked.status(), unpacked.error());
+    assertArrayEquals(new byte[] {7}, Files.readAllBytes(extracted.resolve("a/b.txt")));
+  }
+
   /** Profile omission cannot bypass the library's explicit output-source overlap rejection. */
   @Test
   // The compatibility profile reads the Windows active ANSI code page (GetACP).

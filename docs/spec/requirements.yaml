@@ -467,11 +467,14 @@ requirements:
       - https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179510
       - https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179557
       - https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5525693059
+      - https://github.com/evildarkarchon/jbsa/issues/140
     lifecycle_state: active
     verification_class: automated-test
     implementation_tickets:
       - .scratch/jbsa-1-0/issues/49-complete-the-cross-family-bsarch-compatible-cli.md
-    test_evidence: []
+      - https://github.com/evildarkarchon/jbsa/issues/142
+    test_evidence:
+      - jbsa-cli/src/test/java/io/github/evildarkarchon/jbsa/cli/MainTest.java
   - id: JBSA-CLI-002
     owner:
       document: docs/spec/bsarch-cli.md
@@ -555,11 +558,14 @@ requirements:
       - https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812837
       - https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947
       - https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5533832048
+      - https://github.com/evildarkarchon/jbsa/issues/140
     lifecycle_state: active
     verification_class: conformance-case
     implementation_tickets:
       - .scratch/jbsa-1-0/issues/49-complete-the-cross-family-bsarch-compatible-cli.md
-    test_evidence: []
+      - https://github.com/evildarkarchon/jbsa/issues/142
+    test_evidence:
+      - jbsa-cli/src/test/java/io/github/evildarkarchon/jbsa/cli/MainTest.java
   - id: JBSA-CLI-008
     owner:
       document: docs/spec/bsarch-cli.md
@@ -2288,13 +2294,16 @@ requirements:
       - https://github.com/evildarkarchon/jbsa/issues/15#issuecomment-5520876855
       - https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179549
       - https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5525693059
+      - https://github.com/evildarkarchon/jbsa/issues/140
     lifecycle_state: active
     verification_class: automated-test
     implementation_tickets:
       - .scratch/jbsa-1-0/issues/33-establish-the-contract-baseline-public-archive-interface.md
+      - https://github.com/evildarkarchon/jbsa/issues/142
     test_evidence:
       - docs/development/interface-freeze.md
       - jbsa-conformance-tests/src/test/java/io/github/evildarkarchon/jbsa/verification/PublicRequestContractIT.java
+      - jbsa/src/test/java/io/github/evildarkarchon/jbsa/PackUnusableSourcesTest.java
   - id: JBSA-LIB-008
     owner:
       document: docs/spec/library-interface.md
@@ -2307,13 +2316,17 @@ requirements:
       - https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812837
       - https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947
       - https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5533832048
+      - https://github.com/evildarkarchon/jbsa/issues/140
     lifecycle_state: active
     verification_class: automated-test
     implementation_tickets:
       - .scratch/jbsa-1-0/issues/33-establish-the-contract-baseline-public-archive-interface.md
+      - https://github.com/evildarkarchon/jbsa/issues/142
     test_evidence:
       - docs/development/interface-freeze.md
       - jbsa-conformance-tests/src/test/java/io/github/evildarkarchon/jbsa/verification/PublicRequestContractIT.java
+      - jbsa/src/test/java/io/github/evildarkarchon/jbsa/PackUnusableSourcesTest.java
+      - jbsa/src/test/java/io/github/evildarkarchon/jbsa/internal/pack/PackSourcesTest.java
   - id: JBSA-LIB-009
     owner:
       document: docs/spec/library-interface.md
