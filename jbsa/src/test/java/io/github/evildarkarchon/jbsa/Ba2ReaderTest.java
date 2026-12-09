@@ -26,8 +26,10 @@ final class Ba2ReaderTest {
   /** Preserves complete wire names and exposes bounded stored content through the public API. */
   @Test
   void opensStoredGeneralBa2() throws Exception {
-    try (OpenArchive archive =
-        BethesdaArchives.standard().open(literal(ONE), OpenOptions.standard())) {
+    Path path = literal(ONE);
+    assertTrue(BethesdaArchives.standard().inspect(path).ddsTarget().isEmpty());
+    try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard())) {
+      assertTrue(archive.inspection().ddsTarget().isEmpty());
       EntryMetadata entry = archive.entry(0).metadata();
       assertEquals("a\\b.txt", entry.displayName());
       assertEquals(ArchiveFamily.FO4_GENERAL_BA2, entry.family());
@@ -94,9 +96,11 @@ final class Ba2ReaderTest {
         "42544458 02000000 474e524c 01000000 5000000000000000 0100000000000000 "
             + "7400bca3 74787400 ce51b53a 00011000 4400000000000000 0c000000 01000000 0df0adba "
             + "78da010100feff0700080008 0700 612f622e747874";
-    try (OpenArchive archive =
-            BethesdaArchives.standard().open(literal(versionTwo), OpenOptions.standard());
+    Path path = literal(versionTwo);
+    assertTrue(BethesdaArchives.standard().inspect(path).ddsTarget().isEmpty());
+    try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard());
         EntryContent content = archive.entry(0).openContent()) {
+      assertTrue(archive.inspection().ddsTarget().isEmpty());
       assertEquals(ArchiveFamily.STARFIELD_GENERAL_BA2, archive.inspection().metadata().family());
       assertEquals(
           new WireVersion(2),

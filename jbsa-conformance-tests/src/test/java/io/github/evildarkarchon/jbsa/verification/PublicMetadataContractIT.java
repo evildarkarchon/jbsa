@@ -5,17 +5,25 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.evildarkarchon.jbsa.ArchiveAssessment;
+import io.github.evildarkarchon.jbsa.ArchiveDetection;
+import io.github.evildarkarchon.jbsa.ArchiveDisposition;
 import io.github.evildarkarchon.jbsa.ArchiveEncoding;
 import io.github.evildarkarchon.jbsa.ArchiveFamily;
+import io.github.evildarkarchon.jbsa.ArchiveInspection;
 import io.github.evildarkarchon.jbsa.ArchiveMetadata;
 import io.github.evildarkarchon.jbsa.Ba2Subtype;
+import io.github.evildarkarchon.jbsa.DdsTarget;
+import io.github.evildarkarchon.jbsa.DetectionStatus;
 import io.github.evildarkarchon.jbsa.EntryMetadata;
 import io.github.evildarkarchon.jbsa.NormalizedNameIdentity;
+import io.github.evildarkarchon.jbsa.ValidationExtent;
 import io.github.evildarkarchon.jbsa.WireName;
 import io.github.evildarkarchon.jbsa.WireVersion;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import org.junit.jupiter.api.Tag;
@@ -117,5 +125,125 @@ class PublicMetadataContractIT {
             ArchiveFamily.FO4_DDS_BA2, ddsEncoding, 1, Long.MIN_VALUE, OptionalLong.empty());
     assertEquals(-1L, general.fileNameTableOffset());
     assertEquals(Long.MIN_VALUE, dds.fileNameTableOffset());
+  }
+
+  /**
+   * ArchiveInspection requires a resolved DDS target if and only if its metadata is DdsBa2, while
+   * keeping 3- and 4-argument convenience constructors defaulting to empty for non-DDS families.
+   */
+  @Test
+  void archiveInspectionRequiresDdsTargetIfAndOnlyIfMetadataIsDdsBa2() {
+    var assessment =
+        new ArchiveAssessment(
+            ArchiveDisposition.CONFORMING, new ValidationExtent.Structure(), List.of());
+    var prefix = new WireName(new byte[4]);
+    var tes3Detection =
+        new ArchiveDetection(
+            DetectionStatus.SUPPORTED_FAMILY,
+            prefix,
+            Optional.of(ArchiveFamily.TES3_BSA),
+            Optional.empty(),
+            Optional.empty(),
+            OptionalLong.empty());
+    var tes3Metadata = new ArchiveMetadata.Tes3(0, 12, 12);
+
+    var bsaEncoding =
+        new ArchiveEncoding(
+            Optional.of(new WireVersion(0x67)), Optional.empty(), OptionalLong.empty());
+    var bsaDetection =
+        new ArchiveDetection(
+            DetectionStatus.SUPPORTED_FAMILY,
+            prefix,
+            Optional.of(ArchiveFamily.TES4_BSA),
+            Optional.of(new WireVersion(0x67)),
+            Optional.empty(),
+            OptionalLong.empty());
+    var bsaMetadata =
+        new ArchiveMetadata.VersionedBsa(ArchiveFamily.TES4_BSA, bsaEncoding, 0, 0, 36, 0, 0, 0, 0);
+
+    var generalEncoding =
+        new ArchiveEncoding(
+            Optional.of(new WireVersion(1)), Optional.of(Ba2Subtype.GNRL), OptionalLong.empty());
+    var generalDetection =
+        new ArchiveDetection(
+            DetectionStatus.SUPPORTED_FAMILY,
+            prefix,
+            Optional.of(ArchiveFamily.FO4_GENERAL_BA2),
+            Optional.of(new WireVersion(1)),
+            Optional.of(Ba2Subtype.GNRL),
+            OptionalLong.empty());
+    var generalMetadata =
+        new ArchiveMetadata.GeneralBa2(
+            ArchiveFamily.FO4_GENERAL_BA2, generalEncoding, 0, 0, OptionalLong.empty());
+
+    var ddsEncoding =
+        new ArchiveEncoding(
+            Optional.of(new WireVersion(1)), Optional.of(Ba2Subtype.DX10), OptionalLong.empty());
+    var ddsDetection =
+        new ArchiveDetection(
+            DetectionStatus.SUPPORTED_FAMILY,
+            prefix,
+            Optional.of(ArchiveFamily.FO4_DDS_BA2),
+            Optional.of(new WireVersion(1)),
+            Optional.of(Ba2Subtype.DX10),
+            OptionalLong.empty());
+    var ddsMetadata =
+        new ArchiveMetadata.DdsBa2(
+            ArchiveFamily.FO4_DDS_BA2, ddsEncoding, 0, 0, OptionalLong.empty());
+
+    ArchiveInspection tes3ThreeArg = new ArchiveInspection(tes3Detection, tes3Metadata, assessment);
+    assertEquals(Optional.empty(), tes3ThreeArg.ddsTarget());
+    ArchiveInspection tes3FourArg =
+        new ArchiveInspection(tes3Detection, tes3Metadata, assessment, List.of());
+    assertEquals(Optional.empty(), tes3FourArg.ddsTarget());
+    ArchiveInspection bsaFourArg =
+        new ArchiveInspection(bsaDetection, bsaMetadata, assessment, List.of());
+    assertEquals(Optional.empty(), bsaFourArg.ddsTarget());
+    ArchiveInspection generalFourArg =
+        new ArchiveInspection(generalDetection, generalMetadata, assessment, List.of());
+    assertEquals(Optional.empty(), generalFourArg.ddsTarget());
+
+    ArchiveInspection ddsPc =
+        new ArchiveInspection(
+            ddsDetection, ddsMetadata, assessment, List.of(), Optional.of(DdsTarget.PC));
+    assertEquals(Optional.of(DdsTarget.PC), ddsPc.ddsTarget());
+    ArchiveInspection ddsXbox =
+        new ArchiveInspection(
+            ddsDetection, ddsMetadata, assessment, List.of(), Optional.of(DdsTarget.XBOX));
+    assertEquals(Optional.of(DdsTarget.XBOX), ddsXbox.ddsTarget());
+
+    assertThrows(
+        NullPointerException.class,
+        () -> new ArchiveInspection(ddsDetection, ddsMetadata, assessment, List.of(), null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new ArchiveInspection(
+                ddsDetection, ddsMetadata, assessment, List.of(), Optional.empty()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new ArchiveInspection(ddsDetection, ddsMetadata, assessment));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> new ArchiveInspection(ddsDetection, ddsMetadata, assessment, List.of()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new ArchiveInspection(
+                tes3Detection, tes3Metadata, assessment, List.of(), Optional.of(DdsTarget.PC)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new ArchiveInspection(
+                bsaDetection, bsaMetadata, assessment, List.of(), Optional.of(DdsTarget.PC)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new ArchiveInspection(
+                generalDetection,
+                generalMetadata,
+                assessment,
+                List.of(),
+                Optional.of(DdsTarget.XBOX)));
   }
 }

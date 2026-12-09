@@ -27,7 +27,9 @@ final class BsaReaderTest {
   @Test
   void opensStoredOblivionArchive() throws Exception {
     Path path = literal(ONE);
+    assertTrue(BethesdaArchives.standard().inspect(path).ddsTarget().isEmpty());
     try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard())) {
+      assertTrue(archive.inspection().ddsTarget().isEmpty());
       EntryMetadata entry = archive.entry(0).metadata();
       assertEquals("a\\b", entry.displayName());
       assertEquals(ArchiveDisposition.CONFORMING, archive.inspection().assessment().disposition());

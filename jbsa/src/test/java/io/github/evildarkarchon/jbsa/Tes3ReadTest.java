@@ -24,9 +24,11 @@ final class Tes3ReadTest {
   void opensLiteralStoredArchiveAndRetainsEofEvidence() throws Exception {
     Path path = literal(ONE);
     ArchiveInspection inspection = BethesdaArchives.standard().inspect(path);
+    assertTrue(inspection.ddsTarget().isEmpty());
     assertEquals(new ArchiveMetadata.Tes3(1, 14, 34), inspection.metadata());
     assertEquals(ArchiveDisposition.CONFORMING, inspection.assessment().disposition());
     try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard())) {
+      assertTrue(archive.inspection().ddsTarget().isEmpty());
       EntryMetadata metadata = archive.entry(0).metadata();
       assertEquals("a", metadata.displayName());
       assertEquals("a", metadata.normalizedNameIdentity().orElseThrow().value());

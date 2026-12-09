@@ -81,7 +81,11 @@ public final class ArchiveValidation {
     ArchiveException failure = retention.finish(List.of());
     if (failure != null) throw failure;
     return new ArchiveInspection(
-        inspection.detection(), inspection.metadata(), assessment, inspection.entries());
+        inspection.detection(),
+        inspection.metadata(),
+        assessment,
+        inspection.entries(),
+        inspection.ddsTarget());
   }
 
   /** Records the complete display name separately from a segment's value and unsigned ordinal. */
