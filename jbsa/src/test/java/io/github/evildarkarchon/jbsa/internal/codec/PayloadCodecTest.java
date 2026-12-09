@@ -196,21 +196,21 @@ final class PayloadCodecTest {
   @Test
   void profilesNameTheAdmittedProviderSet() throws Exception {
     assertEquals(
-        "jbsa-bsa-069-lz4-v1", codec(PayloadCodec.BSA_LZ4_FRAME, Provider.NATIVE).profile());
+        "jbsa-bsa-069-lz4-v2", codec(PayloadCodec.BSA_LZ4_FRAME, Provider.NATIVE).profile());
     assertEquals(
         "jbsa-bsa-069-lz4-portable-v1",
         codec(PayloadCodec.BSA_LZ4_FRAME, Provider.PORTABLE).profile());
-    assertEquals("jbsa-lz4-v1", codec(PayloadCodec.LZ4_RAW, Provider.NATIVE).profile());
+    assertEquals("jbsa-lz4-v2", codec(PayloadCodec.LZ4_RAW, Provider.NATIVE).profile());
     assertEquals("jbsa-lz4-portable-v1", codec(PayloadCodec.LZ4_RAW, Provider.PORTABLE).profile());
 
     String pinned =
         switch (AdmittedCodec.admit(PayloadCodec.LZ4_RAW, "decode", CONTEXT).provider()) {
-          case NATIVE -> "jbsa-lz4-v1";
+          case NATIVE -> "jbsa-lz4-v2";
           case PORTABLE -> "jbsa-lz4-portable-v1";
         };
     String frame =
         switch (AdmittedCodec.admit(PayloadCodec.BSA_LZ4_FRAME, "decode", CONTEXT).provider()) {
-          case NATIVE -> "jbsa-bsa-069-lz4-v1";
+          case NATIVE -> "jbsa-bsa-069-lz4-v2";
           case PORTABLE -> "jbsa-bsa-069-lz4-portable-v1";
         };
     assertEquals(

@@ -39,11 +39,11 @@ final class Ba2ConformanceIT {
       assertNotNull(stream);
       byte[] manifest = stream.readAllBytes();
       assertEquals(
-          "f7221b24458804a454716fb89bbad9f6b3947f8484158e3950e1608e93b4732e",
+          "d4a22ce0034ced35ebd3521fb63b629645a685d06bc1a135b20b21fd3d04b530",
           HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(manifest)));
       assertTrue(
           new String(manifest, java.nio.charset.StandardCharsets.UTF_8)
-              .contains("\"profile_id\":\"jbsa-lz4-v1\""));
+              .contains("\"profile_id\":\"jbsa-lz4-v2\""));
     }
   }
 

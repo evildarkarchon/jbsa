@@ -12,6 +12,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Objects;
 import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.Configuration;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.lz4.LZ4;
 import org.lwjgl.util.lz4.LZ4FDecompressOptions;
 import org.lwjgl.util.lz4.LZ4FPreferences;
@@ -36,11 +38,30 @@ final class NativeLz4 implements Lz4Adapter {
   private NativeLz4() {}
 
   /**
+   * Selects LWJGL's Java 25 FFM memory backend before {@link MemoryUtil} initializes so no
+   * terminally deprecated {@code sun.misc.Unsafe} memory-access methods are invoked.
+   */
+  static void selectFfmMemoryBackend() {
+    Configuration.MEMORY_BACKEND.set("ffm");
+  }
+
+  /**
    * Returns the loaded native library's version number. {@link Lz4Runtime} calls this only after it
    * has found the LWJGL classes and native access, as the last native admission check.
    */
   static int versionNumber() {
     return LZ4.LZ4_versionNumber();
+  }
+
+  /**
+   * Confirms LWJGL initialized its Java 25 FFM memory backend rather than falling back to legacy
+   * {@code sun.misc.Unsafe} access.
+   */
+  static boolean isFfmMemoryBackend() {
+    return MemoryUtil.memBackend()
+        .getClass()
+        .getName()
+        .startsWith("org.lwjgl.system.MemoryBackendFFM");
   }
 
   /** Has nothing left to load: the runtime pins this adapter only after LWJGL has loaded. */

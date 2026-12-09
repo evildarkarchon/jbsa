@@ -40,7 +40,7 @@ final class JdkZlibTest {
     // Resolved after the failure, so an unpinned process proves the failure pinned the same set.
     String profile =
         switch (Lz4Runtime.selected()) {
-          case NATIVE -> "jbsa-lz4-v1";
+          case NATIVE -> "jbsa-lz4-v2";
           case PORTABLE -> "jbsa-lz4-portable-v1";
         };
     assertEquals(FailureKind.FORMAT, failure.primaryFailure().kind());

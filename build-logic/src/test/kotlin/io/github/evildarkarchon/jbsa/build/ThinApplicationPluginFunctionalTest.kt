@@ -122,6 +122,7 @@ class ThinApplicationPluginFunctionalTest {
         )
         assertTrue(result.output.contains("FIXTURE 0.1.0-SNAPSHOT"), result.output)
         assertTrue(result.output.contains("--illegal-native-access=deny"), result.output)
+        assertTrue(result.output.contains("--sun-misc-unsafe-memory-access=deny"), result.output)
         if (System.getProperty("os.name", "").startsWith("Windows")) {
             assertTrue(result.output.contains("-Xrs"), result.output)
         } else {

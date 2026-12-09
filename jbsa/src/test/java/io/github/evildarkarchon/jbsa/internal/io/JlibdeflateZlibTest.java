@@ -152,7 +152,7 @@ final class JlibdeflateZlibTest {
             // The JDK fallback names the pinned LZ4 provider set's profile, as every zlib failure.
             String profile =
                 switch (Lz4Runtime.selected()) {
-                  case NATIVE -> "jbsa-lz4-v1";
+                  case NATIVE -> "jbsa-lz4-v2";
                   case PORTABLE -> "jbsa-lz4-portable-v1";
                 };
             assertEquals(profile, error.diagnostics().getFirst().values().get("profile"));

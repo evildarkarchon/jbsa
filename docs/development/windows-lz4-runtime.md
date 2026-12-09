@@ -35,12 +35,15 @@ failure before source or destination callbacks. Existing Archive Family slices
 continue enforcing their own codec matrix; this ticket introduces no new public
 codec choice or family support claim.
 
-The qualified profile is `jbsa-lz4-v1`, with manifest SHA-256
-`f7221b24458804a454716fb89bbad9f6b3947f8484158e3950e1608e93b4732e`.
-The codec, launch, resource, and throughput evidence is recorded under
-`docs/reviews/issue43-lz4-runtime`. Inventory approval covers those exact runtime
-bytes; the containing ZIP identity reserves the eventual package name and does
-not claim that final application-image qualification has already passed.
+The qualified profile is `jbsa-lz4-v2` (upgraded from `jbsa-lz4-v1` in #144 to
+pin LWJGL's Java 25 FFM memory backend `org.lwjgl.system.MemoryBackendFFM`),
+with manifest SHA-256
+`d4a22ce0034ced35ebd3521fb63b629645a685d06bc1a135b20b21fd3d04b530`.
+The original issue #43 codec, launch, resource, and throughput evidence is
+recorded under `docs/reviews/issue43-lz4-runtime`. Inventory approval covers
+those exact runtime bytes; the containing ZIP identity reserves the eventual
+package name and does not claim that final application-image qualification has
+already passed.
 
 `compliance/dependency-inventory.json` pins the LWJGL 3.4.3 core and LZ4 binding
 JARs and both `natives-windows` classifiers. The native inventory additionally
@@ -67,7 +70,8 @@ The default launch grants native access to `io.github.evildarkarchon.jbsa`
 (Windows filesystem operations), `org.lwjgl`, and `org.lwjgl.lz4`. It explicitly
 resolves `org.lwjgl.natives` and `org.lwjgl.lz4.natives`: the Java bindings do not
 require those resource-only modules. The classpath variant grants `ALL-UNNAMED`.
-Both use `--illegal-native-access=deny` and validate Windows x64, Java 25, and
+Both use `--illegal-native-access=deny` and `--sun-misc-unsafe-memory-access=deny`
+and validate Windows x64, Java 25, and
 the five runtime JAR hashes (the four LWJGL JARs and lz4-java) before invoking
 the CLI. Arguments are passed as an
 argument array. `launch-policy.json` records the exact runtime bytes.
@@ -87,7 +91,7 @@ given one. Its bundled JNI libraries ship inside its JAR but are never loaded;
 they are inventoried as inert payloads. The portable provider writes the same
 wire formats under separate profile identities, `jbsa-lz4-portable-v1` and
 `jbsa-bsa-069-lz4-portable-v1`. A portable pass is portability evidence only,
-never qualification of `jbsa-lz4-v1` (`JBSA-SCOPE-011`, `JBSA-CODEC-013`).
+never qualification of `jbsa-lz4-v2` (`JBSA-SCOPE-011`, `JBSA-CODEC-013`).
 `CAPABILITY codec.unavailable` now means both providers are missing, or that the
 portable provider met a linked-block frame it cannot decode. Stored and
 applicable zlib operations remain usable either way.

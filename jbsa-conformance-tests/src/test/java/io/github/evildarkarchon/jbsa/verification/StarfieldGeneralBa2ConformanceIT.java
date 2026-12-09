@@ -148,10 +148,10 @@ final class StarfieldGeneralBa2ConformanceIT {
       assertNotNull(stream);
       byte[] manifest = stream.readAllBytes();
       assertEquals(
-          "7bf05e18f8baf343fd7ff3252b8544b6782c5940ec883bbf7e931254ba354bc9",
+          "51a962b4901103385ef008a64f4dbb6bfec332ad2987e60651c2a7abfec487f3",
           HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(manifest)));
       String profile = new String(manifest, java.nio.charset.StandardCharsets.UTF_8);
-      assertTrue(profile.contains("\"profile_id\":\"jbsa-starfield-general-lz4-v1\""));
+      assertTrue(profile.contains("\"profile_id\":\"jbsa-starfield-general-lz4-v2\""));
       assertTrue(profile.contains("\"level\":12"));
     }
   }

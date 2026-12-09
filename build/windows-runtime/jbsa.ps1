@@ -39,7 +39,7 @@ foreach ($artifact in $policy.runtimeArtifacts) {
     $paths += $path
 }
 # The CLI owns Ctrl+C through its Win32 handler, so HotSpot must not start shutdown first.
-$launch = @('--illegal-native-access=deny', '-Dfile.encoding=UTF-8', '-Xrs')
+$launch = @('--illegal-native-access=deny', '--sun-misc-unsafe-memory-access=deny', '-Dfile.encoding=UTF-8', '-Xrs')
 if ($ClassPath) {
     $launch += @('--enable-native-access=ALL-UNNAMED', '--class-path', ($paths -join ';'), $policy.mainClass)
 } else {
