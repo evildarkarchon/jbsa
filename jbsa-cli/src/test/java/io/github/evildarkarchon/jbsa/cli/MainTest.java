@@ -201,17 +201,7 @@ class MainTest {
   @EnabledOnOs(OS.WINDOWS)
   void packsDdsWithMandatoryDefaultCompression() throws Exception {
     Path source = Files.createDirectories(temporary.resolve("dds-input/Textures"));
-    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-    bytes
-        .putInt(0, 0x20534444)
-        .putInt(4, 124)
-        .putInt(12, 1)
-        .putInt(16, 1)
-        .putInt(28, 1)
-        .putInt(76, 32)
-        .putInt(80, 4)
-        .putInt(84, 0x31545844);
-    Files.write(source.resolve("Small.dds"), bytes.array());
+    Files.write(source.resolve("Small.dds"), minimalDxt1Dds());
     Path archive = temporary.resolve("dds.ba2");
     Result packed = run("pack", source.getParent().toString(), archive.toString(), "-fo4dds");
     assertEquals(0, packed.status(), packed.error());
@@ -225,6 +215,9 @@ class MainTest {
     assertTrue(dumped.output().contains("Mip range: 0..0"));
     Path xboxNamed = temporary.resolve("dds_xbox.ba2");
     Files.copy(archive, xboxNamed);
+    Result safeXboxInfo = run(xboxNamed.toString());
+    assertEquals(0, safeXboxInfo.status(), safeXboxInfo.error());
+    assertTrue(safeXboxInfo.output().contains("Target: PC"), safeXboxInfo.output());
     Result xboxInfo = run("--compatibility-profile=bsarch-1.0/v1", xboxNamed.toString());
     assertEquals(0, xboxInfo.status(), xboxInfo.error());
     assertTrue(xboxInfo.output().contains("Target: XBOX"), xboxInfo.output());
@@ -233,6 +226,51 @@ class MainTest {
     Result invalid = run("pack", source.getParent().toString(), rejected.toString(), "-fo4dds");
     assertEquals(1, invalid.status(), invalid.error());
     assertTrue(Files.notExists(rejected));
+  }
+
+  /**
+   * Safe CLI inspection renders Target: PC from ArchiveInspection even for _xbox.-named FO4 and
+   * Starfield DDS BA2 archives and omits Target: for non-DDS archives.
+   */
+  @Test
+  void inspectRendersResolvedPcTargetWithoutProfileForDdsArchives() throws Exception {
+    Path source = Files.createDirectories(temporary.resolve("dds-target-input/Textures"));
+    Files.write(source.resolve("Small.dds"), minimalDxt1Dds());
+    for (String selector : List.of("-fo4dds", "-sf1dds")) {
+      Path archive = temporary.resolve("safe" + selector + "_xbox.ba2");
+      Result packed = run("pack", source.getParent().toString(), archive.toString(), selector);
+      assertEquals(0, packed.status(), packed.error());
+      Result inspected = run(archive.toString());
+      assertEquals(0, inspected.status(), inspected.error());
+      assertTrue(inspected.output().contains("Target: PC"), inspected.output());
+    }
+    Path generalArchive = temporary.resolve("safe-general.ba2");
+    Result packedGeneral =
+        run("pack", source.getParent().toString(), generalArchive.toString(), "-fo4");
+    assertEquals(0, packedGeneral.status(), packedGeneral.error());
+    Result inspectedGeneral = run(generalArchive.toString());
+    assertEquals(0, inspectedGeneral.status(), inspectedGeneral.error());
+    assertFalse(inspectedGeneral.output().contains("Target:"), inspectedGeneral.output());
+  }
+
+  /** Profiled CLI inspection renders Target: XBOX for _xbox.-named Starfield DDS archives too. */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void profileInspectRendersResolvedTargetForStarfieldDdsArchives() throws Exception {
+    Path source = Files.createDirectories(temporary.resolve("sf-dds-target-input/Textures"));
+    Files.write(source.resolve("Small.dds"), minimalDxt1Dds());
+    Path archive = temporary.resolve("sf1-dds.ba2");
+    Result packed = run("pack", source.getParent().toString(), archive.toString(), "-sf1dds");
+    assertEquals(0, packed.status(), packed.error());
+    Result pcInfo = run("--compatibility-profile=bsarch-1.0/v1", archive.toString());
+    assertEquals(0, pcInfo.status(), pcInfo.error());
+    assertTrue(pcInfo.output().contains("Target: PC"), pcInfo.output());
+    Path xboxArchive = temporary.resolve("sf1-dds_xbox.ba2");
+    Files.copy(archive, xboxArchive);
+    Result xboxInfo = run("--compatibility-profile=bsarch-1.0/v1", xboxArchive.toString());
+    assertEquals(0, xboxInfo.status(), xboxInfo.error());
+    assertTrue(xboxInfo.output().contains("Target: XBOX"), xboxInfo.output());
   }
 
   /** General BA2 commands expose compressed payloads through the public process boundary. */
@@ -1022,6 +1060,91 @@ class MainTest {
     assertTrue(Files.notExists(emptyArchive));
   }
 
+  /** Safe pack selects UnusableSources.FAIL; bsarch-1.0/v1 selects UnusableSources.OMIT. */
+  @Test
+  void packOptionsUnusableSourcesFollowsProfileSelection() {
+    assertEquals(
+        PackOptions.UnusableSources.FAIL,
+        parseValid(new String[] {"pack", "source", "archive.bsa", "-tes3"})
+            .packOptions()
+            .unusableSources());
+    assertEquals(
+        PackOptions.UnusableSources.OMIT,
+        parseValid(
+                new String[] {
+                  "--compatibility-profile=bsarch-1.0/v1", "pack", "source", "archive.bsa", "-tes3"
+                })
+            .packOptions()
+            .unusableSources());
+  }
+
+  /**
+   * Profiled CLI pack relies on library PathIdentity and single-pass archive admission, omitting
+   * Windows junctions and repacking Starfield version 3 zlib-fallback archive sources.
+   */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void profileOmitsWindowsJunctionAndRepacksStarfieldV3ZlibFallback() throws Exception {
+    Path junctionTarget = Files.createDirectory(temporary.resolve("cli-junction-target"));
+    Files.writeString(junctionTarget.resolve("from-junction.txt"), "junction");
+    Path junction = temporary.resolve("cli-junction");
+    Process mklink =
+        new ProcessBuilder(
+                "cmd.exe", "/c", "mklink", "/J", junction.toString(), junctionTarget.toString())
+            .redirectErrorStream(true)
+            .start();
+    String mklinkOutput =
+        new String(mklink.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertEquals(0, mklink.waitFor(), mklinkOutput);
+    try {
+      Path valid = Files.createDirectory(temporary.resolve("cli-valid-after-junction"));
+      Files.writeString(valid.resolve("kept.txt"), "kept");
+      Path junctionArchive = temporary.resolve("junction-omitted.bsa");
+      Result junctionPacked =
+          run(
+              "--compatibility-profile=bsarch-1.0/v1",
+              "pack",
+              junction + "+" + valid,
+              junctionArchive.toString(),
+              "-tes3");
+      assertEquals(0, junctionPacked.status(), junctionPacked.output() + junctionPacked.error());
+      Result listed = run(junctionArchive.toString(), "-list");
+      assertEquals(0, listed.status(), listed.error());
+      assertTrue(listed.output().contains("Entries: 1"), listed.output());
+      assertTrue(listed.output().contains("kept.txt"), listed.output());
+      assertFalse(listed.output().contains("from-junction.txt"), listed.output());
+    } finally {
+      Files.deleteIfExists(junction);
+    }
+
+    Path sf3Fallback =
+        Files.write(
+            temporary.resolve("cli-sf3-fallback.ba2"),
+            java.util.HexFormat.of()
+                .parseHex(
+                    ("42544458 03000000 474e524c 01000000 5400000000000000 0100000000000000 02000000 "
+                            + "7400bca3 74787400 ce51b53a 00011000 4800000000000000 0c000000 01000000 0df0adba "
+                            + "78da010100feff0700080008 0700 612f622e747874")
+                        .replace(" ", "")));
+    Path repacked = temporary.resolve("cli-repacked-sf3.bsa");
+    Result repackedResult =
+        run(
+            "--compatibility-profile=bsarch-1.0/v1",
+            "pack",
+            sf3Fallback.toString(),
+            repacked.toString(),
+            "-tes3");
+    assertEquals(0, repackedResult.status(), repackedResult.output() + repackedResult.error());
+    assertTrue(
+        repackedResult.output().contains("Warning: [ba2.sf3-zlib-fallback]"),
+        repackedResult.output());
+    Path extracted = Files.createDirectory(temporary.resolve("cli-repacked-sf3-out"));
+    Result unpacked = run("unpack", repacked.toString(), extracted.toString(), "--no-progress");
+    assertEquals(0, unpacked.status(), unpacked.error());
+    assertArrayEquals(new byte[] {7}, Files.readAllBytes(extracted.resolve("a/b.txt")));
+  }
+
   /** Profile omission cannot bypass the library's explicit output-source overlap rejection. */
   @Test
   // The compatibility profile reads the Windows active ANSI code page (GetACP).
@@ -1458,6 +1581,21 @@ class MainTest {
         process.destroyForcibly();
       }
     }
+  }
+
+  /** Builds a minimal 1x1 DXT1 DDS texture with 128-byte header plus one 8-byte BC1 block. */
+  private static byte[] minimalDxt1Dds() {
+    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    bytes
+        .putInt(0, 0x20534444)
+        .putInt(4, 124)
+        .putInt(12, 1)
+        .putInt(16, 1)
+        .putInt(28, 1)
+        .putInt(76, 32)
+        .putInt(80, 4)
+        .putInt(84, 0x31545844);
+    return bytes.array();
   }
 
   /** One committed decode-only CLI vector and its expected extracted payload suffix. */

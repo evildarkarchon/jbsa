@@ -27,6 +27,7 @@ final class Bsa69ReaderTest {
   @Test
   void opensStoredVersion69FolderRecords() throws Exception {
     try (var archive = BethesdaArchives.standard().open(literal(STORED), OpenOptions.standard())) {
+      assertTrue(archive.inspection().ddsTarget().isEmpty());
       EntryMetadata metadata = archive.entry(0).metadata();
       assertEquals(ArchiveFamily.SSE_BSA, metadata.family());
       assertEquals(0x69, metadata.encoding().wireVersion().orElseThrow().value());

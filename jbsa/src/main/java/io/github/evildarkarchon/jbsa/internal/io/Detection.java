@@ -1,15 +1,30 @@
 package io.github.evildarkarchon.jbsa.internal.io;
 
 import io.github.evildarkarchon.jbsa.*;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.OptionalLong;
 
 /** Bounded selector recognition; no index validation or payload dispatch occurs here. */
 public final class Detection {
+  /**
+   * Maximum selector prefix length needed for recognition; the largest identifying selector is the
+   * Starfield v3 compression method at offset 32.
+   */
+  public static final int SELECTOR_BYTES = 36;
+
   private Detection() {}
+
+  /** Reads only the bounded selector prefix from an open input and recognizes it. */
+  public static ArchiveDetection recognize(ArchiveInput source) throws IOException {
+    ByteBuffer prefix = ByteBuffer.allocate((int) Math.min(SELECTOR_BYTES, source.size()));
+    source.readExact(0, prefix);
+    return recognize(Arrays.copyOf(prefix.array(), prefix.position()));
+  }
 
   /** Retains all observed selector bytes, including incomplete and unknown selector components. */
   public static ArchiveDetection recognize(byte[] bytes) {
@@ -49,7 +64,7 @@ public final class Detection {
         status = DetectionStatus.UNSUPPORTED_VARIANT;
       } else if (bytes.length >= 12) {
         subtype = new Ba2Subtype(new String(bytes, 8, 4, StandardCharsets.ISO_8859_1));
-        if (wire == 3 && bytes.length >= 36) {
+        if (wire == 3 && bytes.length >= SELECTOR_BYTES) {
           method = OptionalLong.of(Integer.toUnsignedLong(data.getInt(32)));
         }
         boolean general = subtype.equals(Ba2Subtype.GNRL);

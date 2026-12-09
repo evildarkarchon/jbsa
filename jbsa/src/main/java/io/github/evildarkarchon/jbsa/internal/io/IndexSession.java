@@ -75,6 +75,7 @@ public final class IndexSession {
 
   private long expected = -1;
   private Charset encoding;
+  private Optional<DdsTarget> ddsTarget = Optional.empty();
   private boolean noncanonical;
   private ArchiveInspection completed;
 
@@ -149,7 +150,7 @@ public final class IndexSession {
     checkCount(metadata);
     completed =
         ArchiveValidation.structure(
-            new ArchiveInspection(detection, metadata, structure, entryMetadata()),
+            new ArchiveInspection(detection, metadata, structure, entryMetadata(), ddsTarget),
             context,
             retention);
     return completed;
@@ -179,7 +180,8 @@ public final class IndexSession {
             inspection.detection(),
             inspection.metadata(),
             inspection.assessment(),
-            entryMetadata()),
+            entryMetadata(),
+            inspection.ddsTarget()),
         context,
         retention);
   }
@@ -229,7 +231,8 @@ public final class IndexSession {
 
   /** Reads the fixed recognition prefix without charging it again as parsed format metadata. */
   public ByteBuffer readSelectors(int length) throws IOException {
-    if (length < 0 || length > 36) throw new IllegalArgumentException("Selector extent");
+    if (length < 0 || length > Detection.SELECTOR_BYTES)
+      throw new IllegalArgumentException("Selector extent");
     ByteBuffer result = ByteBuffer.allocate(length).order(java.nio.ByteOrder.LITTLE_ENDIAN);
     input.readExact(0, result);
     return result.flip();
@@ -243,6 +246,13 @@ public final class IndexSession {
     if (count > Integer.MAX_VALUE)
       throw context.failure(FailureKind.POLICY, "io.index-capacity", null);
     expected = count;
+  }
+
+  /** Records the resolved reconstruction DDS target for a DDS BA2 index walk. */
+  public void ddsTarget(DdsTarget target) {
+    Objects.requireNonNull(target, "target");
+    if (ddsTarget.isPresent()) throw new IllegalStateException("DDS target already declared");
+    ddsTarget = Optional.of(target);
   }
 
   /** Reads one encoded header/table window, charging metadata and heap before allocation. */

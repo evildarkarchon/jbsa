@@ -175,7 +175,7 @@ final class ParallelExtractTest {
     BethesdaArchives.standard()
         .pack(withOptions(standard, PackOptions.Compression.ZLIB, 4), OperationControl.standard());
 
-    assertConcurrentParallelEquivalence(archive, "zlib", 4);
+    assertSequentialParallelEquivalence(archive, "zlib", 4);
   }
 
   /**
@@ -208,7 +208,7 @@ final class ParallelExtractTest {
             withOptions(standard, PackOptions.Compression.LZ4_FRAME, 4),
             OperationControl.standard());
 
-    assertConcurrentParallelEquivalence(archive, "bsa-lz4-frame", 6);
+    assertSequentialParallelEquivalence(archive, "bsa-lz4-frame", 6);
   }
 
   /**
@@ -241,7 +241,7 @@ final class ParallelExtractTest {
         .pack(
             withOptions(smallBase, PackOptions.Compression.LZ4_RAW, 4),
             OperationControl.standard());
-    assertConcurrentParallelEquivalence(smallArchive, "sf-general-small", 4);
+    assertSequentialParallelEquivalence(smallArchive, "sf-general-small", 4);
 
     // 2. Large 12 MiB entries: 4 workers exceed the ~32 MiB native ceiling (2 fit concurrently
     // while 2 contend) and coordinate cleanly across multiple waves.
@@ -267,7 +267,7 @@ final class ParallelExtractTest {
         .pack(
             withOptions(largeBase, PackOptions.Compression.LZ4_RAW, 1),
             OperationControl.standard());
-    assertConcurrentParallelEquivalence(largeArchive, "sf-general-large", 4);
+    assertSequentialParallelEquivalence(largeArchive, "sf-general-large", 4);
   }
 
   /**
@@ -301,7 +301,7 @@ final class ParallelExtractTest {
         .pack(
             withOptions(smallBase, PackOptions.Compression.LZ4_RAW, 4),
             OperationControl.standard());
-    assertConcurrentParallelEquivalence(smallArchive, "sf-dds-small", 4);
+    assertSequentialParallelEquivalence(smallArchive, "sf-dds-small", 4);
 
     // 2. Large 4096x4096 2-mip BC1 textures (8 MiB + 2 MiB chunks): 5 workers contend on the
     // ~32 MiB native ceiling across multi-chunk DDS entries while up to 3 decode concurrently.
@@ -328,7 +328,7 @@ final class ParallelExtractTest {
         .pack(
             withOptions(largeBase, PackOptions.Compression.LZ4_RAW, 1),
             OperationControl.standard());
-    assertConcurrentParallelEquivalence(largeArchive, "sf-dds-large", 5);
+    assertSequentialParallelEquivalence(largeArchive, "sf-dds-large", 5);
   }
 
   /** Cancellation while a worker is active drains it and removes private staging before return. */
@@ -852,10 +852,11 @@ final class ParallelExtractTest {
   /**
    * Verifies that parallel extraction with {@code workers} produces identical bytes, Archive
    * Assessment, Validation Extent, Conformance Diagnostics, ProgressSnapshots, and Artifacts as
-   * sequential extraction, while observing real concurrent decoding ({@code >= 2} workers inside
-   * {@code OwnedArchive$Content.read}) on multi-core hosts.
+   * sequential extraction. Deterministic barrier-controlled proof of concurrent sibling decoding
+   * and overlapping extract workers lives in {@code OwnedArchiveRaceTest} and {@code
+   * PublicationPlanTest}, avoiding timing-sensitive stack-trace sampling.
    */
-  private void assertConcurrentParallelEquivalence(Path archive, String label, int workers)
+  private void assertSequentialParallelEquivalence(Path archive, String label, int workers)
       throws Exception {
     Path sequential = directory.resolve(label + "-sequential");
     Path parallel = directory.resolve(label + "-parallel");
@@ -867,36 +868,11 @@ final class ParallelExtractTest {
             .extract(
                 request(archive, sequential, 1),
                 new OperationControl(oneProgress::add, () -> false));
-
-    AtomicInteger peakConcurrent = new AtomicInteger();
-    AtomicBoolean sampling = new AtomicBoolean(true);
-    Thread sampler =
-        Thread.ofPlatform()
-            .daemon(true)
-            .start(
-                () -> {
-                  while (sampling.get()) {
-                    int active = activeContentReaders();
-                    peakConcurrent.accumulateAndGet(active, Math::max);
-                    Thread.onSpinWait();
-                  }
-                });
-    OperationReport multi;
-    try {
-      multi =
-          BethesdaArchives.standard()
-              .extract(
-                  request(archive, parallel, workers),
-                  new OperationControl(
-                      snapshot -> {
-                        parallelProgress.add(snapshot);
-                        peakConcurrent.accumulateAndGet(activeContentReaders(), Math::max);
-                      },
-                      () -> false));
-    } finally {
-      sampling.set(false);
-      sampler.join(5000);
-    }
+    OperationReport multi =
+        BethesdaArchives.standard()
+            .extract(
+                request(archive, parallel, workers),
+                new OperationControl(parallelProgress::add, () -> false));
 
     List<EntryMetadata> entries = BethesdaArchives.standard().inspect(archive).entries();
     Set<Long> expectedOrdinals = new java.util.HashSet<>();
@@ -914,32 +890,6 @@ final class ParallelExtractTest {
     assertEquals(one.diagnostics(), multi.diagnostics());
     assertEquals(oneProgress, parallelProgress);
     assertEquals(relative(sequential, one.artifacts()), relative(parallel, multi.artifacts()));
-    if (Runtime.getRuntime().availableProcessors() >= 2) {
-      assertTrue(
-          peakConcurrent.get() >= 2,
-          "expected >= 2 concurrent " + label + " decoders, observed " + peakConcurrent.get());
-    }
-  }
-
-  /** Counts named extraction workers actively reading decoded content past admission. */
-  private static int activeContentReaders() {
-    int count = 0;
-    for (var entry : Thread.getAllStackTraces().entrySet()) {
-      Thread thread = entry.getKey();
-      if (!thread.isAlive()
-          || !thread.getName().startsWith("jbsa-extract-")
-          || !thread.getName().contains("-worker-")) {
-        continue;
-      }
-      for (StackTraceElement frame : entry.getValue()) {
-        if (frame.getClassName().endsWith("OwnedArchive$Content")
-            && frame.getMethodName().equals("read")) {
-          count++;
-          break;
-        }
-      }
-    }
-    return count;
   }
 
   /** Produces semi-compressible distinct bytes that exercise real zlib decoding work. */

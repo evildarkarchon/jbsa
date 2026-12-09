@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -367,7 +368,17 @@ record Invocation(
             profile,
             target,
             workers,
-            new PackOptions(masks, compression, sharing, splitting, archiveFlags, fileFlags),
+            new PackOptions(
+                masks,
+                compression,
+                sharing,
+                splitting,
+                archiveFlags,
+                fileFlags,
+                Map.of(),
+                profile.equals(Optional.of(CompatibilityProfile.BSARCH_1_0_V1))
+                    ? PackOptions.UnusableSources.OMIT
+                    : PackOptions.UnusableSources.FAIL),
             family,
             familySelector,
             list || dump,

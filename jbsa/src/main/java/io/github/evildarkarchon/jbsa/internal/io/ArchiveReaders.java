@@ -35,7 +35,9 @@ public final class ArchiveReaders {
           // this value unchanged, so detect and inspect agree on the evidence (JBSA-DET-001).
           ArchiveDetection detection =
               Detection.recognize(
-                  session.readSelectors((int) Math.min(36, session.size())).array());
+                  session
+                      .readSelectors((int) Math.min(Detection.SELECTOR_BYTES, session.size()))
+                      .array());
           Optional<CompatibilityProfile> profile = options.compatibilityProfile();
           IndexSession.IndexWalk ba2 = s -> Ba2Reader.walk(s, detection, options);
           return switch (detection.family().orElse(null)) {

@@ -4,9 +4,7 @@ import io.github.evildarkarchon.jbsa.internal.io.ArchiveInput;
 import io.github.evildarkarchon.jbsa.internal.io.Detection;
 import io.github.evildarkarchon.jbsa.internal.io.IoContext;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -36,18 +34,13 @@ public final class BethesdaArchives {
    */
   public ArchiveDetection detect(Path path) throws ArchiveException {
     Objects.requireNonNull(path, "path");
-    // The largest identifying selector is the Starfield v3 method at offset 32. Never read
-    // payloads.
-    ByteBuffer prefix;
     try (ArchiveInput source = ArchiveInput.open(path, Operation.DETECT)) {
-      prefix = ByteBuffer.allocate((int) Math.min(36L, source.size()));
-      source.readExact(0, prefix);
+      return Detection.recognize(source);
     } catch (ArchiveException cause) {
       throw cause;
     } catch (IOException cause) {
       throw IoContext.source(path, Operation.DETECT).ioFailure(cause);
     }
-    return Detection.recognize(Arrays.copyOf(prefix.array(), prefix.position()));
   }
 
   /**

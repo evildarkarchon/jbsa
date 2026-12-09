@@ -11,11 +11,13 @@ The `jbsa` CLI **MUST** be a thin consumer of
 `BethesdaArchives.standard()` through [JBSA-LIB-001](library-interface.md#jbsa-lib-001).
 Archive information, `-list`, and `-dump` **MUST** use one detached
 `inspect(Path, OpenOptions)` result; `pack` **MUST** construct one immutable
-`PackRequest`; `unpack` **MUST** construct one immutable `ExtractRequest`; and
-both mutations **MUST** use `OperationControl` under
-[JBSA-LIB-010](library-interface.md#jbsa-lib-010). The CLI **MUST** propagate the
-selected Compatibility Profile or none and `ResourceLimits.standard()` through
-those options and requests.
+`PackRequest` passing its ordered source operands directly and selecting
+`PackOptions.UnusableSources.OMIT` under `--compatibility-profile=bsarch-1.0/v1`
+(`PackOptions.UnusableSources.FAIL` otherwise); `unpack` **MUST** construct one
+immutable `ExtractRequest`; and both mutations **MUST** use `OperationControl`
+under [JBSA-LIB-010](library-interface.md#jbsa-lib-010). The CLI **MUST**
+propagate the selected Compatibility Profile or none and
+`ResourceLimits.standard()` through those options and requests.
 
 The CLI **MUST** own only argument parsing, path presentation, stream rendering,
 console signal handling, process status, and launch behavior. It **MUST NOT**
@@ -25,7 +27,7 @@ implementation metadata as prohibited by
 **MUST NOT** add JSON output, selected-extraction syntax, provider selection, resource
 tuning, or another command surface.
 
-_Source decisions: [accepted public-library CLI seam](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [profile-aware inspection clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179510), [standard-limit clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179557)._
+_Source decisions: [accepted public-library CLI seam](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [profile-aware inspection clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179510), [standard-limit clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179557), [public pack unusable-source seam](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-CLI-002
 
@@ -199,11 +201,15 @@ Recursive discovery **MUST** preserve the directory-source no-follow, omission,
 and source-shape behavior owned by
 [JBSA-LIB-008](library-interface.md#jbsa-lib-008) and the classification and
 revalidation outcomes owned by
-[JBSA-IO-006](io-and-publication.md#jbsa-io-006). The CLI **MUST NOT** convert an
-omitted indirection into a separate loose-file `PackSource` or expose
-provider-specific indirection terminology through the public library.
+[JBSA-IO-006](io-and-publication.md#jbsa-io-006). The CLI **MUST NOT** pre-probe
+declared pack sources, duplicate output-overlap matching outside the library,
+convert an omitted indirection into a separate loose-file `PackSource`, or
+expose provider-specific indirection terminology through the public library;
+profiled unusable-source omission under
+[JBSA-COMPAT-005](compatibility-profiles.md#jbsa-compat-005) **MUST** be
+delegated to the library via `PackOptions.UnusableSources.OMIT`.
 
-_Source decisions: [accepted sources, overlays, and filesystem behavior](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [accepted dynamic split-output clarification](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5524023451), [extensionless split-name clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179533), [filesystem-source-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812829), [directory-order review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812837), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [accepted `0.10.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5533832048)._
+_Source decisions: [accepted sources, overlays, and filesystem behavior](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [accepted dynamic split-output clarification](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5524023451), [extensionless split-name clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179533), [filesystem-source-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812829), [directory-order review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812837), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [accepted `0.10.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5533832048), [library-owned unusable-source omission](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-CLI-008
 
@@ -229,7 +235,10 @@ _Source decision: [accepted extraction destination, replacement, and containment
 Archive information **MUST** begin with a stable, locale-independent summary
 containing the supplied archive path, Archive Family, applicable wire version,
 subtype and compression method, entry count, compressed-entry count and codec,
-applicable target, and applicable archive and file flags.
+applicable resolved reconstruction DDS Target taken directly from the detached
+`ArchiveInspection` under [JBSA-LIB-006](library-interface.md#jbsa-lib-006)
+without re-inferring target selection in the CLI, and applicable archive and
+file flags.
 
 `-list` **MUST** then emit each entry display name retained under
 [JBSA-LIB-006](library-interface.md#jbsa-lib-006), including a required marked
@@ -241,7 +250,7 @@ DDS dimensions, DXGI format, cubemap state, mip ranges, and logical chunk facts.
 Record labels and order **MUST** be stable. Padding, exact whitespace, and
 explanatory prose **MUST NOT** be conformance fields.
 
-_Source decisions: [accepted information, list, and dump records](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947)._
+_Source decisions: [accepted information, list, and dump records](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [resolved DDS Target on ArchiveInspection](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-CLI-010
 

@@ -121,7 +121,17 @@ General BA2, and DDS BA2 facts without exposing parser, codec, or provider
 implementations. Exact fields and canonical encoder ordering remain owned by the
 [Archive Family specifications](README.md#specification-index).
 
-_Source decisions: [accepted public metadata model](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [normalized-name-identity clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179517), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947)._
+Detached `ArchiveInspection` **MUST** expose an optional resolved reconstruction
+`DdsTarget` that is present if and only if its archive metadata is
+`ArchiveMetadata.DdsBa2` (reporting the exact `DdsTarget` resolved from
+`OpenOptions` and any active Compatibility Profile for canonical DDS header
+reconstruction) and empty for every other Archive Family. `ArchiveMetadata.DdsBa2`
+itself **MUST** remain purely wire envelope facts independent of `OpenOptions`.
+Constructing an `ArchiveInspection` whose `ddsTarget` presence disagrees with
+whether its metadata is `ArchiveMetadata.DdsBa2` **MUST** fail as an unchecked
+programmer contract violation (`IllegalArgumentException`).
+
+_Source decisions: [accepted public metadata model](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [normalized-name-identity clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179517), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [resolved DDS Target on ArchiveInspection](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-LIB-007
 
@@ -131,10 +141,15 @@ Policy, `ResourceLimits`, worker selection, and applicable immutable open and
 extraction options. `PackRequest` **MUST** identify the destination, target
 Archive Family and encoding, selected Compatibility Profile or none, ordered
 `PackSource` values, target policy, Diagnostic Policy, `ResourceLimits`, worker
-selection, and applicable filtering, compression, sharing, and splitting
-choices. For Versioned BSA, the request **MUST** independently identify
-automatic or explicit archive-flag selection and automatic or explicit
-file-flag selection.
+selection, and applicable filtering, compression, sharing, splitting, and
+unusable-source disposition (`PackOptions.UnusableSources`) choices. For
+Versioned BSA, the request **MUST** independently identify automatic or explicit
+archive-flag selection and automatic or explicit file-flag selection.
+`PackOptions.standard()` and convenience constructors that omit
+`unusableSources` **MUST** default to `PackOptions.UnusableSources.FAIL`;
+selecting `PackOptions.UnusableSources.OMIT` without
+`CompatibilityProfile.BSARCH_1_0_V1` **MUST** be rejected as a programmer
+contract violation during `PackRequest` construction.
 
 The public `DdsTarget` value **MUST** have exactly `PC` and `XBOX` variants and
 **MUST** remain distinct from Archive Family, wire version, BA2 subtype, codec,
@@ -150,7 +165,7 @@ Programmer contract violations in a request **MUST** be reported as unchecked
 failures; archive, source, policy, capability, and destination non-success after
 an operation is invoked **MUST** use [Operation semantics](operation-semantics.md).
 
-_Source decisions: [accepted immutable operation requests](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [accepted programmer-error boundary](https://github.com/evildarkarchon/jbsa/issues/13#issuecomment-5520636777), [accepted worker selection](https://github.com/evildarkarchon/jbsa/issues/15#issuecomment-5520876855), [DDS encode-target clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179549)._
+_Source decisions: [accepted immutable operation requests](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [accepted programmer-error boundary](https://github.com/evildarkarchon/jbsa/issues/13#issuecomment-5520636777), [accepted worker selection](https://github.com/evildarkarchon/jbsa/issues/15#issuecomment-5520876855), [DDS encode-target clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179549), [profile-gated unusable-source pack option](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-LIB-008
 
@@ -215,7 +230,28 @@ A generated payload factory **MUST** be repeatable, **MUST** return a fresh
 for stabilization, hashing, comparison, retry, or packing. Ownership of every
 returned channel **MUST** pass to JBSA.
 
-_Source decisions: [accepted source-overlay and generated-input interface](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [accepted generated-input lifetime](https://github.com/evildarkarchon/jbsa/issues/12#issuecomment-5520294067), [normalized-name-identity clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179517), [filesystem-source-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812829), [directory-order review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812837), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [accepted `0.10.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5533832048)._
+When `PackOptions.UnusableSources.OMIT` is explicitly selected with
+`CompatibilityProfile.BSARCH_1_0_V1`, omission **MUST** apply exclusively to
+declared `PackSource.DetectedPath` roots after explicit destination and numbered
+Archive Part output-overlap rejection (`source.output-overlap`). Under that
+choice, JBSA **MUST** omit a declared `DetectedPath` root that is absent, an
+indirection (including symbolic links and Windows junctions or other reparse
+points), neither a regular file nor a directory, unreadable at the declared root
+(`SOURCE` during root inspection, root directory open/listing before any
+descendant is accounted, or regular-file selector detection), or an archive
+source whose bounded open fails with `SOURCE`, `FORMAT`, or `UNSUPPORTED`. JBSA
+**MUST** treat a readable zero-entry archive source (including a Tolerated
+Noncanonical Archive) as a usable empty source that retains its Archive
+Assessment, diagnostics, and metadata accounting, and **MUST** admit a Starfield
+version 3 zlib-fallback archive source in a single pass under
+`BSARCH_1_0_V1`. Omission **MUST NOT** swallow `POLICY` (including
+`source.output-overlap`, `ResourceLimits` breaches, Diagnostic Policy
+rejections, and `pack.invalid-encode-name`), `CAPABILITY`, `CANCELLED`,
+`INTERNAL`, mid-walk `SOURCE` failures on descendants inside a readable
+directory root, or any failure on `PackSource.NamedFile` or
+`PackSource.GeneratedEntry`.
+
+_Source decisions: [accepted source-overlay and generated-input interface](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [accepted generated-input lifetime](https://github.com/evildarkarchon/jbsa/issues/12#issuecomment-5520294067), [normalized-name-identity clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179517), [filesystem-source-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812829), [directory-order review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812837), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [accepted `0.10.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5533832048), [profile-gated unusable-source omission in pack planning](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-LIB-009
 

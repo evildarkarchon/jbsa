@@ -38,6 +38,7 @@ public final class PackSources {
       PackRequest request, OperationSession operation, ResourceBudget budget, Charset encoding)
       throws IOException {
     Map<NormalizedNameIdentity, Entry> overlay = new LinkedHashMap<>();
+    boolean omitUnusable = request.options().unusableSources() == PackOptions.UnusableSources.OMIT;
     for (PackSource source : request.sources()) {
       operation.checkpoint(OperationPhase.PREFLIGHT, OptionalLong.empty());
       if (source instanceof PackSource.GeneratedEntry generated) {
@@ -66,17 +67,28 @@ public final class PackSources {
         // Each check is located at the path it examined, here the detected root itself.
         IoContext context = IoContext.source(path, Operation.PACK);
         rejectOutput(path, request.destination(), context);
-        PathIdentity.Snapshot shape = PathIdentity.inspect(path, context);
-        if (shape == null || shape.indirection())
+        PathIdentity.Snapshot shape;
+        try {
+          shape = PathIdentity.inspect(path, context);
+        } catch (ArchiveException failure) {
+          if (omitUnusable && failure.kind() == FailureKind.SOURCE) continue;
+          throw failure;
+        }
+        if (shape == null || shape.indirection()) {
+          if (omitUnusable) continue;
           throw context.roleFailure("source.not-regular", null);
+        }
         if (shape.directory()) {
           List<Entry> discovered = new ArrayList<>();
+          boolean rootUnreadable;
           try {
-            walk(path, discovered, request, operation, budget, encoding);
+            rootUnreadable =
+                walk(path, discovered, request, operation, budget, encoding, omitUnusable);
           } catch (IOException failure) {
             // A raw tree-walk fault, such as an unreadable directory, is SOURCE at the walked root.
             throw context.structure(failure);
           }
+          if (rootUnreadable) continue;
           discovered.sort(
               Comparator.comparing((Entry entry) -> entry.identity().value())
                   .thenComparing(Entry::displayName));
@@ -84,7 +96,13 @@ public final class PackSources {
             if (included(entry.displayName, request.options())) overlay.put(entry.identity, entry);
         } else if (shape.regular()) {
           SourceFile stable = SourceFile.fromSnapshot(path, shape);
-          ArchiveDetection detection = BethesdaArchives.standard().detect(path);
+          ArchiveDetection detection;
+          try {
+            detection = detectSource(context);
+          } catch (ArchiveException failure) {
+            if (omitUnusable && failure.kind() == FailureKind.SOURCE) continue;
+            throw failure;
+          }
           if (detection.status() == DetectionStatus.UNRECOGNIZED) {
             admit(
                 loose(path.getFileName().toString(), stable, encoding),
@@ -93,13 +111,22 @@ public final class PackSources {
                 operation,
                 budget);
           } else {
-            try (OwnedArchive archive =
-                ArchiveReaders.open(
-                    path,
-                    new OpenOptions(
-                        request.compatibilityProfile(), request.resourceLimits(), Optional.empty()),
-                    Operation.PACK,
-                    request.diagnosticPolicy())) {
+            OwnedArchive opened;
+            try {
+              opened =
+                  ArchiveReaders.open(
+                      path,
+                      new OpenOptions(
+                          request.compatibilityProfile(),
+                          request.resourceLimits(),
+                          Optional.empty()),
+                      Operation.PACK,
+                      request.diagnosticPolicy());
+            } catch (ArchiveException failure) {
+              if (omitUnusable && isOmissibleArchiveFailure(failure.kind())) continue;
+              throw failure;
+            }
+            try (OwnedArchive archive = opened) {
               operation.assessment(archive.inspection().assessment());
               // Each closed source index releases its own memory, while parsed metadata remains
               // charged to this pack invocation even when all its entries are later overlaid.
@@ -140,25 +167,52 @@ public final class PackSources {
               }
             }
           }
-        } else throw context.roleFailure("source.not-regular", null);
+        } else if (!omitUnusable) {
+          throw context.roleFailure("source.not-regular", null);
+        }
       }
     }
     return new ArrayList<>(overlay.values());
   }
 
   /**
+   * Reads bounded selector bytes for one detected regular file under Operation.PACK without
+   * following a final-component indirection.
+   */
+  private static ArchiveDetection detectSource(IoContext context) throws IOException {
+    try (ArchiveInput source = ArchiveInput.openSource(context)) {
+      return Detection.recognize(source);
+    } catch (IOException cause) {
+      throw context.structure(cause);
+    }
+  }
+
+  /**
+   * Whether an archive-open failure marks an unusable archive source under UnusableSources.OMIT.
+   */
+  private static boolean isOmissibleArchiveFailure(FailureKind kind) {
+    return kind == FailureKind.SOURCE
+        || kind == FailureKind.FORMAT
+        || kind == FailureKind.UNSUPPORTED;
+  }
+
+  /**
    * Discovers one directory root's regular files. Each file is planned as a loose source at its own
    * path; structured failures and stop signals pass through, and a raw walk fault reaches the
-   * caller, which locates it at the root.
+   * caller, which locates it at the root. Under {@code omitUnusable}, a failure to open or list the
+   * declared root itself (before any descendant is accounted) returns {@code true} so the caller
+   * omits the root instead of failing.
    */
-  private static void walk(
+  private static boolean walk(
       Path root,
       List<Entry> discovered,
       PackRequest request,
       OperationSession operation,
       ResourceBudget budget,
-      Charset encoding)
+      Charset encoding,
+      boolean omitUnusable)
       throws IOException {
+    boolean[] rootUnreadable = {false};
     Files.walkFileTree(
         root,
         new SimpleFileVisitor<>() {
@@ -194,7 +248,21 @@ public final class PackSources {
             }
             return FileVisitResult.CONTINUE;
           }
+
+          /**
+           * Omits only a root open/list failure before any descendant is accounted; descendant
+           * faults always propagate.
+           */
+          @Override
+          public FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
+            if (omitUnusable && file.equals(root) && discovered.isEmpty()) {
+              rootUnreadable[0] = true;
+              return FileVisitResult.TERMINATE;
+            }
+            return super.visitFileFailed(file, exc);
+          }
         });
+    return rootUnreadable[0];
   }
 
   /**
