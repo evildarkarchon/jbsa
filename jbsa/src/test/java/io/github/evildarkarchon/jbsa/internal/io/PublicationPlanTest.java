@@ -8,7 +8,12 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -270,6 +275,54 @@ final class PublicationPlanTest {
             new Artifact(root.resolve("b"), 3, ArtifactState.PUBLISHED),
             new Artifact(root.resolve("c"), 4, ArtifactState.PUBLISHED)),
         report.artifacts());
+  }
+
+  /**
+   * Parallel extraction executes multiple entry writers concurrently on distinct named platform
+   * workers and delivers staged ordinals and published bytes in Logical Plan Order.
+   */
+  @Test
+  void parallelExtractionRunsEntryWritersConcurrentlyOnNamedWorkers() throws Exception {
+    Path root = directory.resolve("concurrent");
+    var bothActive = new CyclicBarrier(2);
+    var workerThreads = new CopyOnWriteArrayList<String>();
+    var staged = new CopyOnWriteArrayList<Long>();
+    PublicationTransaction.Writer barrierWriter =
+        output -> {
+          String name = Thread.currentThread().getName();
+          assertTrue(
+              name.startsWith("jbsa-extract-") && name.contains("-worker-"),
+              "expected named extract worker, observed " + name);
+          workerThreads.add(name);
+          try {
+            bothActive.await(5, TimeUnit.SECONDS);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException(interrupted);
+          } catch (BrokenBarrierException | TimeoutException failure) {
+            throw new IOException("parallel extraction workers did not overlap", failure);
+          }
+          output.write(0, ByteBuffer.wrap(new byte[] {7}));
+        };
+    var plan =
+        new PublicationTransaction.Plan.Extraction(
+            root,
+            List.of(
+                new PublicationTransaction.Entry("a", barrierWriter, 1, 1),
+                new PublicationTransaction.Entry("b", barrierWriter, 1, 4)),
+            TargetPolicy.FAIL,
+            new WorkerSelection.UpTo(2),
+            staged::add,
+            PublicationTransaction.SourceClose.NONE);
+    Publications.run(
+        session(Operation.EXTRACT),
+        plan,
+        ResourceLimits.standard(),
+        new PublicationTransaction.FileActions());
+    assertEquals(2, Set.copyOf(workerThreads).size(), "expected two distinct worker threads");
+    assertEquals(List.of(1L, 4L), staged);
+    assertArrayEquals(new byte[] {7}, Files.readAllBytes(root.resolve("a")));
+    assertArrayEquals(new byte[] {7}, Files.readAllBytes(root.resolve("b")));
   }
 
   /**

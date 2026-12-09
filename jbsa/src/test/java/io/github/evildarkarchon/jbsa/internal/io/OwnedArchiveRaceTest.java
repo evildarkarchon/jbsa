@@ -3,6 +3,7 @@ package io.github.evildarkarchon.jbsa.internal.io;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.github.evildarkarchon.jbsa.*;
+import io.github.evildarkarchon.jbsa.internal.codec.AdmittedCodec;
 import io.github.evildarkarchon.jbsa.internal.codec.PayloadCodec;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -899,6 +900,191 @@ final class OwnedArchiveRaceTest {
         });
   }
 
+  /**
+   * Sibling cursors opened via the waitable extraction seam decode concurrently across streaming
+   * (zlib, BSA LZ4 frame), single-span raw-LZ4, and multi-chunk raw-LZ4 DDS modes without
+   * serializing on {@code OwnedArchive.lifetime} or shared decoder locks.
+   */
+  @Test
+  void siblingCursorsDecodeConcurrentlyAcrossAllModes() throws Exception {
+    byte[] zlibPlain0 = "zlib-concurrent-entry-0".getBytes(StandardCharsets.US_ASCII);
+    byte[] zlibPlain1 = "zlib-concurrent-entry-1".getBytes(StandardCharsets.US_ASCII);
+    byte[] zlibPacked0 = OwnedArchiveTest.deflate(zlibPlain0);
+    byte[] zlibPacked1 = OwnedArchiveTest.deflate(zlibPlain1);
+    assertConcurrentSiblingDecode(
+        concat(zlibPacked0, zlibPacked1),
+        zlibPlain0,
+        zlibPlain1,
+        session -> {
+          session.declareEntries(2);
+          session.add(
+              OwnedArchiveTest.syntheticMeta(0, "a.bin", zlibPlain0.length, zlibPacked0.length),
+              0,
+              zlibPacked0.length,
+              PayloadCodec.ZLIB);
+          session.add(
+              OwnedArchiveTest.syntheticMeta(1, "b.bin", zlibPlain1.length, zlibPacked1.length),
+              zlibPacked0.length,
+              zlibPacked1.length,
+              PayloadCodec.ZLIB);
+        });
+
+    byte[] lz4FramePlain0 = "lz4-frame-concurrent-entry-0".getBytes(StandardCharsets.US_ASCII);
+    byte[] lz4FramePlain1 = "lz4-frame-concurrent-entry-1".getBytes(StandardCharsets.US_ASCII);
+    byte[] lz4FramePacked0 = encodeLz4(PayloadCodec.BSA_LZ4_FRAME, lz4FramePlain0);
+    byte[] lz4FramePacked1 = encodeLz4(PayloadCodec.BSA_LZ4_FRAME, lz4FramePlain1);
+    assertConcurrentSiblingDecode(
+        concat(lz4FramePacked0, lz4FramePacked1),
+        lz4FramePlain0,
+        lz4FramePlain1,
+        session -> {
+          session.declareEntries(2);
+          session.add(
+              OwnedArchiveTest.syntheticMeta(
+                  0, "a.bin", lz4FramePlain0.length, lz4FramePacked0.length),
+              0,
+              lz4FramePacked0.length,
+              PayloadCodec.BSA_LZ4_FRAME);
+          session.add(
+              OwnedArchiveTest.syntheticMeta(
+                  1, "b.bin", lz4FramePlain1.length, lz4FramePacked1.length),
+              lz4FramePacked0.length,
+              lz4FramePacked1.length,
+              PayloadCodec.BSA_LZ4_FRAME);
+        });
+
+    byte[] rawPlain0 = "raw-lz4-concurrent-entry-0".getBytes(StandardCharsets.US_ASCII);
+    byte[] rawPlain1 = "raw-lz4-concurrent-entry-1".getBytes(StandardCharsets.US_ASCII);
+    byte[] rawPacked0 = encodeLz4(PayloadCodec.LZ4_RAW, rawPlain0);
+    byte[] rawPacked1 = encodeLz4(PayloadCodec.LZ4_RAW, rawPlain1);
+    assertConcurrentSiblingDecode(
+        concat(rawPacked0, rawPacked1),
+        rawPlain0,
+        rawPlain1,
+        session -> {
+          session.declareEntries(2);
+          session.add(
+              OwnedArchiveTest.syntheticMeta(0, "a.bin", rawPlain0.length, rawPacked0.length),
+              0,
+              rawPacked0.length,
+              PayloadCodec.LZ4_RAW);
+          session.add(
+              OwnedArchiveTest.syntheticMeta(1, "b.bin", rawPlain1.length, rawPacked1.length),
+              rawPacked0.length,
+              rawPacked1.length,
+              PayloadCodec.LZ4_RAW);
+        });
+
+    byte[] ddsHeader = {68, 68, 83, 32};
+    assertConcurrentSiblingDecode(
+        concat(rawPacked0, rawPacked1),
+        concat(ddsHeader, rawPlain0),
+        concat(ddsHeader, rawPlain1),
+        session -> {
+          session.declareEntries(2);
+          session.addDds(
+              OwnedArchiveTest.syntheticMeta(
+                  0, "a.dds", ddsHeader.length + (long) rawPlain0.length, rawPacked0.length),
+              ddsHeader,
+              List.of(new EntryMetadata.DdsChunk(0, rawPacked0.length, rawPlain0.length, 0, 0, 0)),
+              PayloadCodec.LZ4_RAW);
+          session.addDds(
+              OwnedArchiveTest.syntheticMeta(
+                  1, "b.dds", ddsHeader.length + (long) rawPlain1.length, rawPacked1.length),
+              ddsHeader,
+              List.of(
+                  new EntryMetadata.DdsChunk(
+                      rawPacked0.length, rawPacked1.length, rawPlain1.length, 0, 0, 0)),
+              PayloadCodec.LZ4_RAW);
+        });
+  }
+
+  /**
+   * Proves with a 2-party read barrier that two sibling cursors enter {@code Content.read} and
+   * decode simultaneously on the shared {@link OwnedArchive}.
+   */
+  private static void assertConcurrentSiblingDecode(
+      byte[] backing, byte[] expected0, byte[] expected1, IndexPopulator populator)
+      throws Exception {
+    ControlledChannel channel = new ControlledChannel(backing);
+    channel.firstReadBarrier = new CyclicBarrier(2);
+    try (OwnedArchive archive = open(channel, populator)) {
+      AtomicReference<byte[]> actual0 = new AtomicReference<>();
+      AtomicReference<byte[]> actual1 = new AtomicReference<>();
+      AtomicReference<Throwable> failure0 = new AtomicReference<>();
+      AtomicReference<Throwable> failure1 = new AtomicReference<>();
+      Thread first =
+          Thread.ofPlatform()
+              .start(
+                  () -> {
+                    try (EntryContent content = archive.openContent(0, () -> {})) {
+                      actual0.set(readAll(content));
+                      assertEquals(
+                          new ValidationExtent.Payloads(Set.of(0L)),
+                          content.assessment().orElseThrow().extent());
+                    } catch (Throwable cause) {
+                      failure0.set(cause);
+                    }
+                  });
+      Thread second =
+          Thread.ofPlatform()
+              .start(
+                  () -> {
+                    try (EntryContent content = archive.openContent(1, () -> {})) {
+                      actual1.set(readAll(content));
+                      assertEquals(
+                          new ValidationExtent.Payloads(Set.of(1L)),
+                          content.assessment().orElseThrow().extent());
+                    } catch (Throwable cause) {
+                      failure1.set(cause);
+                    }
+                  });
+      first.join(5000);
+      second.join(5000);
+      assertFalse(first.isAlive(), "first sibling decoder stalled");
+      assertFalse(second.isAlive(), "second sibling decoder stalled");
+      assertNull(failure0.get());
+      assertNull(failure1.get());
+      assertEquals(2, channel.barrierThreads.size(), "both siblings must reach the read barrier");
+      assertArrayEquals(expected0, actual0.get());
+      assertArrayEquals(expected1, actual1.get());
+    }
+  }
+
+  /** Encodes a synthetic LZ4 fixture with the active provider so both Windows and Linux run it. */
+  private static byte[] encodeLz4(PayloadCodec codec, byte[] plain) throws IOException {
+    IoContext context = IoContext.source(Path.of("lz4-fixture.bin"), Operation.PACK);
+    AdmittedCodec admitted = AdmittedCodec.admit(codec, "encode", context);
+    AdmittedCodec.Cost cost = admitted.encodeCost(plain.length);
+    try (ResourceBudget budget = new ResourceBudget(ResourceLimits.standard(), context);
+        ResourceBudget.Lease lease = budget.reserve(cost.heapBytes(), cost.nativeBytes(), 0, 0)) {
+      var out = new java.io.ByteArrayOutputStream();
+      admitted.encode(
+          (offset, dst) -> {
+            int count = dst.remaining();
+            dst.put(plain, Math.toIntExact(offset), count);
+          },
+          plain.length,
+          (offset, src) -> {
+            byte[] slice = new byte[src.remaining()];
+            src.get(slice);
+            out.write(slice);
+          },
+          () -> {},
+          lease,
+          context);
+      return out.toByteArray();
+    }
+  }
+
+  /** Concatenates two small test byte arrays. */
+  private static byte[] concat(byte[] first, byte[] second) {
+    byte[] combined = new byte[first.length + second.length];
+    System.arraycopy(first, 0, combined, 0, first.length);
+    System.arraycopy(second, 0, combined, first.length, second.length);
+    return combined;
+  }
+
   /** Supplies a structural index directly to the unexported constructor seam. */
   private static OpenArchive open(ControlledChannel channel) throws Exception {
     return open(
@@ -1002,7 +1188,9 @@ final class OwnedArchiveRaceTest {
   private static final class ControlledChannel extends FileChannel {
     final CountDownLatch entered = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
+    final Set<Long> barrierThreads = ConcurrentHashMap.newKeySet();
     private final byte[] bytes;
+    CyclicBarrier firstReadBarrier;
     boolean block;
     boolean truncate;
     boolean failClose;
@@ -1023,6 +1211,16 @@ final class OwnedArchiveRaceTest {
     public int read(ByteBuffer dst, long position) throws IOException {
       reads++;
       entered.countDown();
+      if (firstReadBarrier != null && barrierThreads.add(Thread.currentThread().threadId())) {
+        try {
+          firstReadBarrier.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException cause) {
+          Thread.currentThread().interrupt();
+          throw new ClosedByInterruptException();
+        } catch (BrokenBarrierException | TimeoutException cause) {
+          throw new IOException("concurrent decode barrier failed", cause);
+        }
+      }
       if (block) {
         try {
           if (!release.await(5, TimeUnit.SECONDS)) throw new IOException("test barrier timeout");
