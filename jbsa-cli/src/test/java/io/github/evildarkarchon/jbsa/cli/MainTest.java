@@ -201,17 +201,7 @@ class MainTest {
   @EnabledOnOs(OS.WINDOWS)
   void packsDdsWithMandatoryDefaultCompression() throws Exception {
     Path source = Files.createDirectories(temporary.resolve("dds-input/Textures"));
-    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-    bytes
-        .putInt(0, 0x20534444)
-        .putInt(4, 124)
-        .putInt(12, 1)
-        .putInt(16, 1)
-        .putInt(28, 1)
-        .putInt(76, 32)
-        .putInt(80, 4)
-        .putInt(84, 0x31545844);
-    Files.write(source.resolve("Small.dds"), bytes.array());
+    Files.write(source.resolve("Small.dds"), minimalDxt1Dds());
     Path archive = temporary.resolve("dds.ba2");
     Result packed = run("pack", source.getParent().toString(), archive.toString(), "-fo4dds");
     assertEquals(0, packed.status(), packed.error());
@@ -245,17 +235,7 @@ class MainTest {
   @Test
   void inspectRendersResolvedPcTargetWithoutProfileForDdsArchives() throws Exception {
     Path source = Files.createDirectories(temporary.resolve("dds-target-input/Textures"));
-    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-    bytes
-        .putInt(0, 0x20534444)
-        .putInt(4, 124)
-        .putInt(12, 1)
-        .putInt(16, 1)
-        .putInt(28, 1)
-        .putInt(76, 32)
-        .putInt(80, 4)
-        .putInt(84, 0x31545844);
-    Files.write(source.resolve("Small.dds"), bytes.array());
+    Files.write(source.resolve("Small.dds"), minimalDxt1Dds());
     for (String selector : List.of("-fo4dds", "-sf1dds")) {
       Path archive = temporary.resolve("safe" + selector + "_xbox.ba2");
       Result packed = run("pack", source.getParent().toString(), archive.toString(), selector);
@@ -279,17 +259,7 @@ class MainTest {
   @EnabledOnOs(OS.WINDOWS)
   void profileInspectRendersResolvedTargetForStarfieldDdsArchives() throws Exception {
     Path source = Files.createDirectories(temporary.resolve("sf-dds-target-input/Textures"));
-    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-    bytes
-        .putInt(0, 0x20534444)
-        .putInt(4, 124)
-        .putInt(12, 1)
-        .putInt(16, 1)
-        .putInt(28, 1)
-        .putInt(76, 32)
-        .putInt(80, 4)
-        .putInt(84, 0x31545844);
-    Files.write(source.resolve("Small.dds"), bytes.array());
+    Files.write(source.resolve("Small.dds"), minimalDxt1Dds());
     Path archive = temporary.resolve("sf1-dds.ba2");
     Result packed = run("pack", source.getParent().toString(), archive.toString(), "-sf1dds");
     assertEquals(0, packed.status(), packed.error());
@@ -1611,6 +1581,21 @@ class MainTest {
         process.destroyForcibly();
       }
     }
+  }
+
+  /** Builds a minimal 1x1 DXT1 DDS texture with 128-byte header plus one 8-byte BC1 block. */
+  private static byte[] minimalDxt1Dds() {
+    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    bytes
+        .putInt(0, 0x20534444)
+        .putInt(4, 124)
+        .putInt(12, 1)
+        .putInt(16, 1)
+        .putInt(28, 1)
+        .putInt(76, 32)
+        .putInt(80, 4)
+        .putInt(84, 0x31545844);
+    return bytes.array();
   }
 
   /** One committed decode-only CLI vector and its expected extracted payload suffix. */

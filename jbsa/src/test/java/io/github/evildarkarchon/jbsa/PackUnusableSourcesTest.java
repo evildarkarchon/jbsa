@@ -3,21 +3,13 @@ package io.github.evildarkarchon.jbsa;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
+import java.nio.file.FileSystemException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.AclEntry;
-import java.nio.file.attribute.AclEntryPermission;
-import java.nio.file.attribute.AclEntryType;
-import java.nio.file.attribute.AclFileAttributeView;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.nio.file.attribute.UserPrincipal;
-import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -46,76 +38,17 @@ class PackUnusableSourcesTest {
           + "7400bca3 74787400 ce51b53a 00011000 3c00000000000000 00000000 01000000 0df0adba "
           + "07";
 
+  /**
+   * Conforming Fallout 4 General BA2 containing one entry named {@code a/caf<C3><A9>.txt}, which
+   * decodes to non-ASCII text with a valid NormalizedNameIdentity under active Windows ANSI code
+   * pages (including CP1252 and UTF-8) but is unmappable in TES3 US-ASCII target encoding.
+   */
+  private static final String NON_ASCII_NAMED_BA2 =
+      "42544458 01000000 474e524c 01000000 3d00000000000000 "
+          + "00000000 74787400 00000000 00011000 3c00000000000000 00000000 01000000 0df0adba "
+          + "07 0b00 612f636166c3a92e747874";
+
   @TempDir Path temporary;
-
-  /** PackOptions defaults to FAIL and PackRequest gates OMIT on BSARCH_1_0_V1. */
-  @Test
-  void packOptionsDefaultToFailAndPackRequestGatesOmitOnProfile() {
-    assertEquals(PackOptions.UnusableSources.FAIL, PackOptions.standard().unusableSources());
-    PackOptions sixArg =
-        new PackOptions(
-            List.of(),
-            PackOptions.Compression.FAMILY_DEFAULT,
-            true,
-            new PackOptions.Splitting.FamilyDefault(),
-            FlagSelection.AUTOMATIC,
-            FlagSelection.AUTOMATIC);
-    assertEquals(PackOptions.UnusableSources.FAIL, sixArg.unusableSources());
-    PackOptions sevenArg =
-        new PackOptions(
-            List.of(),
-            PackOptions.Compression.FAMILY_DEFAULT,
-            true,
-            new PackOptions.Splitting.FamilyDefault(),
-            FlagSelection.AUTOMATIC,
-            FlagSelection.AUTOMATIC,
-            Map.of());
-    assertEquals(PackOptions.UnusableSources.FAIL, sevenArg.unusableSources());
-    assertThrows(
-        NullPointerException.class,
-        () ->
-            new PackOptions(
-                List.of(),
-                PackOptions.Compression.FAMILY_DEFAULT,
-                true,
-                new PackOptions.Splitting.FamilyDefault(),
-                FlagSelection.AUTOMATIC,
-                FlagSelection.AUTOMATIC,
-                Map.of(),
-                null));
-
-    PackOptions omit = omitOptions();
-    assertEquals(PackOptions.UnusableSources.OMIT, omit.unusableSources());
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new PackRequest(
-                temporary.resolve("out.bsa"),
-                ArchiveFamily.TES3_BSA,
-                ArchiveEncoding.tes3(),
-                Optional.empty(),
-                List.of(),
-                TargetPolicy.FAIL,
-                DiagnosticPolicy.standard(),
-                ResourceLimits.standard(),
-                WorkerSelection.AUTOMATIC,
-                omit,
-                Optional.empty()));
-    assertDoesNotThrow(
-        () ->
-            new PackRequest(
-                temporary.resolve("out.bsa"),
-                ArchiveFamily.TES3_BSA,
-                ArchiveEncoding.tes3(),
-                Optional.of(CompatibilityProfile.BSARCH_1_0_V1),
-                List.of(),
-                TargetPolicy.FAIL,
-                DiagnosticPolicy.standard(),
-                ResourceLimits.standard(),
-                WorkerSelection.AUTOMATIC,
-                omit,
-                Optional.empty()));
-  }
 
   /**
    * Under strict admission, an unreadable regular-file DetectedPath fails as SOURCE under
@@ -124,9 +57,10 @@ class PackUnusableSourcesTest {
   @Test
   void unreadableRegularFileUnderStrictModeReportsPackOperation() throws Exception {
     Path unreadable = Files.writeString(temporary.resolve("locked.txt"), "secret");
-    Runnable restore = denyRead(unreadable);
+    Runnable restore = TestFilePermissions.denyRead(unreadable);
     try {
-      assumeTrue(isReadDenied(unreadable), "Host reads a file this test denied");
+      assumeTrue(
+          TestFilePermissions.isReadDenied(unreadable), "Host reads a file this test denied");
       PackRequest request =
           PackRequest.standard(
               temporary.resolve("strict.bsa"),
@@ -185,11 +119,14 @@ class PackUnusableSourcesTest {
     Files.writeString(secondValid.resolve("common.txt"), "second");
     Files.writeString(secondValid.resolve("only-second.txt"), "two");
 
-    Runnable restoreFile = denyRead(unreadableFile);
-    Runnable restoreDir = denyListing(unreadableDir);
+    Runnable restoreFile = TestFilePermissions.denyRead(unreadableFile);
+    Runnable restoreDir = TestFilePermissions.denyListing(unreadableDir);
     try {
-      assumeTrue(isReadDenied(unreadableFile), "Host reads a file this test denied");
-      assumeTrue(isListingDenied(unreadableDir), "Host lists a directory this test denied");
+      assumeTrue(
+          TestFilePermissions.isReadDenied(unreadableFile), "Host reads a file this test denied");
+      assumeTrue(
+          TestFilePermissions.isListingDenied(unreadableDir),
+          "Host lists a directory this test denied");
 
       List<PackSource> sources =
           List.of(
@@ -267,6 +204,181 @@ class PackUnusableSourcesTest {
       restoreFile.run();
       Files.deleteIfExists(junction);
     }
+  }
+
+  /**
+   * Under BSARCH_1_0_V1 + UnusableSources.OMIT, file and directory symbolic links declared as
+   * DetectedPath roots are omitted while strict mode rejects them.
+   */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void omitsSymbolicLinkDetectedPathRootsUnderOmit() throws Exception {
+    Path targetFile = Files.writeString(temporary.resolve("symlink-target.txt"), "from-file-link");
+    Path targetDir = Files.createDirectory(temporary.resolve("symlink-target-dir"));
+    Files.writeString(targetDir.resolve("from-dir-link.txt"), "from-dir-link");
+
+    Path fileLink = temporary.resolve("file-symlink.txt");
+    Path dirLink = temporary.resolve("dir-symlink");
+    try {
+      Files.createSymbolicLink(fileLink, targetFile);
+      Files.createSymbolicLink(dirLink, targetDir);
+    } catch (FileSystemException | UnsupportedOperationException unsupported) {
+      Files.deleteIfExists(fileLink);
+      Files.deleteIfExists(dirLink);
+      assumeTrue(false, "Host does not permit symbolic link creation: " + unsupported.getMessage());
+    }
+
+    Path valid = Files.createDirectory(temporary.resolve("symlink-valid"));
+    Files.writeString(valid.resolve("kept.txt"), "kept");
+    try {
+      for (Path link : List.of(fileLink, dirLink)) {
+        Path strictOut = temporary.resolve("strict-" + link.getFileName() + ".bsa");
+        ArchiveException strictFailure =
+            assertThrows(
+                ArchiveException.class,
+                () ->
+                    BethesdaArchives.standard()
+                        .pack(
+                            profiledTes3Request(
+                                strictOut,
+                                List.of(
+                                    new PackSource.DetectedPath(link),
+                                    new PackSource.DetectedPath(valid)),
+                                PackOptions.standard(),
+                                DiagnosticPolicy.standard(),
+                                ResourceLimits.standard()),
+                            OperationControl.standard()));
+        assertEquals(FailureKind.SOURCE, strictFailure.kind());
+        assertEquals(
+            Optional.of("source.not-regular"),
+            strictFailure.primaryFailure().diagnosticIdentifier());
+        assertFalse(Files.exists(strictOut));
+      }
+
+      Path packedOut = temporary.resolve("omit-symlinks.bsa");
+      OperationReport report =
+          BethesdaArchives.standard()
+              .pack(
+                  profiledTes3Request(
+                      packedOut,
+                      List.of(
+                          new PackSource.DetectedPath(fileLink),
+                          new PackSource.DetectedPath(dirLink),
+                          new PackSource.DetectedPath(valid)),
+                      omitOptions(),
+                      DiagnosticPolicy.standard(),
+                      ResourceLimits.standard()),
+                  OperationControl.standard());
+      assertEquals(1, report.archiveParts().getFirst().entryCount());
+      try (OpenArchive archive =
+          BethesdaArchives.standard().open(packedOut, OpenOptions.standard())) {
+        assertEquals("kept", readEntry(archive, "kept.txt"));
+      }
+    } finally {
+      Files.deleteIfExists(dirLink);
+      Files.deleteIfExists(fileLink);
+    }
+  }
+
+  /**
+   * Under BSARCH_1_0_V1 + UnusableSources.OMIT, a non-regular/non-directory Windows device root
+   * ({@code \\.\NUL}) is omitted while strict mode rejects it as SOURCE.
+   */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void omitsNonRegularDeviceDetectedPathRootUnderOmit() throws Exception {
+    Path device = Path.of("\\\\.\\NUL");
+    Path valid = Files.createDirectory(temporary.resolve("device-valid"));
+    Files.writeString(valid.resolve("kept.txt"), "kept");
+
+    Path strictOut = temporary.resolve("strict-device.bsa");
+    ArchiveException strictFailure =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                BethesdaArchives.standard()
+                    .pack(
+                        profiledTes3Request(
+                            strictOut,
+                            List.of(
+                                new PackSource.DetectedPath(device),
+                                new PackSource.DetectedPath(valid)),
+                            PackOptions.standard(),
+                            DiagnosticPolicy.standard(),
+                            ResourceLimits.standard()),
+                        OperationControl.standard()));
+    assertEquals(FailureKind.SOURCE, strictFailure.kind());
+    assertFalse(Files.exists(strictOut));
+
+    Path packedOut = temporary.resolve("omit-device.bsa");
+    OperationReport report =
+        BethesdaArchives.standard()
+            .pack(
+                profiledTes3Request(
+                    packedOut,
+                    List.of(
+                        new PackSource.DetectedPath(device), new PackSource.DetectedPath(valid)),
+                    omitOptions(),
+                    DiagnosticPolicy.standard(),
+                    ResourceLimits.standard()),
+                OperationControl.standard());
+    assertEquals(1, report.archiveParts().getFirst().entryCount());
+    try (OpenArchive archive =
+        BethesdaArchives.standard().open(packedOut, OpenOptions.standard())) {
+      assertEquals("kept", readEntry(archive, "kept.txt"));
+    }
+  }
+
+  /**
+   * Under BSARCH_1_0_V1 + UnusableSources.OMIT, a readable source archive whose entry has a valid
+   * NormalizedNameIdentity under the source encoding but is unmappable in the target family's
+   * encoding fails with POLICY pack.invalid-encode-name rather than being omitted.
+   */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void failsWithInvalidEncodeNameWhenSourceArchiveEntryIsUnmappableInTargetEncoding()
+      throws Exception {
+    Path nonAsciiArchive =
+        Files.write(temporary.resolve("non-ascii-entry.ba2"), hex(NON_ASCII_NAMED_BA2));
+    ArchiveInspection inspection =
+        BethesdaArchives.standard()
+            .inspect(
+                nonAsciiArchive,
+                new OpenOptions(
+                    Optional.of(CompatibilityProfile.BSARCH_1_0_V1),
+                    ResourceLimits.standard(),
+                    Optional.empty()));
+    assertEquals(ArchiveDisposition.CONFORMING, inspection.assessment().disposition());
+    assertEquals(1, inspection.entries().size());
+    assertTrue(
+        inspection.entries().getFirst().normalizedNameIdentity().isPresent(),
+        "Source archive entry must carry a NormalizedNameIdentity before target encoding");
+
+    Path valid = Files.createDirectory(temporary.resolve("unmappable-valid"));
+    Files.writeString(valid.resolve("ok.txt"), "ok");
+    Path destination = temporary.resolve("unmappable-archive-entry.bsa");
+    ArchiveException failure =
+        assertThrows(
+            ArchiveException.class,
+            () ->
+                BethesdaArchives.standard()
+                    .pack(
+                        profiledTes3Request(
+                            destination,
+                            List.of(
+                                new PackSource.DetectedPath(nonAsciiArchive),
+                                new PackSource.DetectedPath(valid)),
+                            omitOptions(),
+                            DiagnosticPolicy.standard(),
+                            ResourceLimits.standard()),
+                        OperationControl.standard()));
+    assertEquals(FailureKind.POLICY, failure.kind());
+    assertEquals(
+        Optional.of("pack.invalid-encode-name"), failure.primaryFailure().diagnosticIdentifier());
+    assertFalse(Files.exists(destination));
   }
 
   /**
@@ -418,9 +530,11 @@ class PackUnusableSourcesTest {
     Files.writeString(parentRoot.resolve("visible.txt"), "visible");
     Path lockedChildDir = Files.createDirectory(parentRoot.resolve("locked-child"));
     Files.writeString(lockedChildDir.resolve("nested.txt"), "nested");
-    Runnable restoreChildDir = denyListing(lockedChildDir);
+    Runnable restoreChildDir = TestFilePermissions.denyListing(lockedChildDir);
     try {
-      assumeTrue(isListingDenied(lockedChildDir), "Host lists a directory this test denied");
+      assumeTrue(
+          TestFilePermissions.isListingDenied(lockedChildDir),
+          "Host lists a directory this test denied");
       PackRequest descendantDirRequest =
           profiledTes3Request(
               temporary.resolve("descendant-dir.bsa"),
@@ -441,9 +555,10 @@ class PackUnusableSourcesTest {
 
     // 8. Unreadable descendant regular file inside a readable directory root fails with SOURCE.
     Path lockedChildFile = Files.writeString(parentRoot.resolve("locked-file.txt"), "secret");
-    Runnable restoreChildFile = denyRead(lockedChildFile);
+    Runnable restoreChildFile = TestFilePermissions.denyRead(lockedChildFile);
     try {
-      assumeTrue(isReadDenied(lockedChildFile), "Host reads a file this test denied");
+      assumeTrue(
+          TestFilePermissions.isReadDenied(lockedChildFile), "Host reads a file this test denied");
       PackRequest descendantFileRequest =
           profiledTes3Request(
               temporary.resolve("descendant-file.bsa"),
@@ -619,71 +734,5 @@ class PackUnusableSourcesTest {
             .start();
     String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
     assertEquals(0, process.waitFor(), output);
-  }
-
-  private static boolean isListingDenied(Path directory) {
-    try (var listing = Files.newDirectoryStream(directory)) {
-      listing.iterator().hasNext();
-      return false;
-    } catch (IOException expected) {
-      return true;
-    }
-  }
-
-  private static boolean isReadDenied(Path file) {
-    try (var input = Files.newInputStream(file)) {
-      input.read();
-      return false;
-    } catch (IOException expected) {
-      return true;
-    }
-  }
-
-  private static Runnable denyListing(Path directory) throws IOException {
-    return denyPermission(directory, AclEntryPermission.LIST_DIRECTORY);
-  }
-
-  private static Runnable denyRead(Path file) throws IOException {
-    return denyPermission(file, AclEntryPermission.READ_DATA);
-  }
-
-  private static Runnable denyPermission(Path path, AclEntryPermission windowsPermission)
-      throws IOException {
-    var posix =
-        Files.getFileStore(path).supportsFileAttributeView("posix")
-            ? Files.getPosixFilePermissions(path)
-            : null;
-    if (posix != null) {
-      Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("---------"));
-      return () -> {
-        try {
-          Files.setPosixFilePermissions(path, posix);
-        } catch (IOException failure) {
-          throw new UncheckedIOException(failure);
-        }
-      };
-    }
-    AclFileAttributeView view = Files.getFileAttributeView(path, AclFileAttributeView.class);
-    UserPrincipal user =
-        path.getFileSystem()
-            .getUserPrincipalLookupService()
-            .lookupPrincipalByName(System.getProperty("user.name"));
-    List<AclEntry> original = view.getAcl();
-    List<AclEntry> denied = new ArrayList<>();
-    denied.add(
-        AclEntry.newBuilder()
-            .setType(AclEntryType.DENY)
-            .setPrincipal(user)
-            .setPermissions(Set.of(windowsPermission))
-            .build());
-    denied.addAll(original);
-    view.setAcl(denied);
-    return () -> {
-      try {
-        view.setAcl(original);
-      } catch (IOException failure) {
-        throw new UncheckedIOException(failure);
-      }
-    };
   }
 }

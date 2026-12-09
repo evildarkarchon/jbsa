@@ -11,18 +11,10 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.AclEntry;
-import java.nio.file.attribute.AclEntryPermission;
-import java.nio.file.attribute.AclEntryType;
-import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.FileTime;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.nio.file.attribute.UserPrincipal;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -236,16 +228,12 @@ class PackSourceLocationTest {
     Files.createDirectories(locked);
     Files.write(root.resolve("visible.bin"), new byte[] {1});
     Files.write(locked.resolve("hidden.bin"), new byte[] {2});
-    Runnable restore = denyListing(locked);
+    Runnable restore = TestFilePermissions.denyListing(locked);
     try {
-      boolean denied;
-      try (var listing = Files.newDirectoryStream(locked)) {
-        denied = false;
-      } catch (IOException expected) {
-        denied = true;
-      }
       // A superuser lists anything, so the fault cannot be provoked there.
-      assumeTrue(denied, "The host lists a directory this test denied");
+      assumeTrue(
+          TestFilePermissions.isListingDenied(locked),
+          "The host lists a directory this test denied");
       var request =
           PackRequest.standard(
               directory.resolve("walked.ba2"),
@@ -269,49 +257,5 @@ class PackSourceLocationTest {
     } finally {
       restore.run();
     }
-  }
-
-  /**
-   * Denies listing one directory until the returned action runs: an ACL deny entry for the current
-   * user on Windows, or no permissions at all on a POSIX host.
-   */
-  private static Runnable denyListing(Path directory) throws IOException {
-    var posix =
-        Files.getFileStore(directory).supportsFileAttributeView("posix")
-            ? Files.getPosixFilePermissions(directory)
-            : null;
-    if (posix != null) {
-      Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("---------"));
-      return () -> {
-        try {
-          Files.setPosixFilePermissions(directory, posix);
-        } catch (IOException failure) {
-          throw new java.io.UncheckedIOException(failure);
-        }
-      };
-    }
-    AclFileAttributeView view = Files.getFileAttributeView(directory, AclFileAttributeView.class);
-    UserPrincipal user =
-        directory
-            .getFileSystem()
-            .getUserPrincipalLookupService()
-            .lookupPrincipalByName(System.getProperty("user.name"));
-    List<AclEntry> original = view.getAcl();
-    List<AclEntry> denied = new ArrayList<>();
-    denied.add(
-        AclEntry.newBuilder()
-            .setType(AclEntryType.DENY)
-            .setPrincipal(user)
-            .setPermissions(Set.of(AclEntryPermission.LIST_DIRECTORY))
-            .build());
-    denied.addAll(original);
-    view.setAcl(denied);
-    return () -> {
-      try {
-        view.setAcl(original);
-      } catch (IOException failure) {
-        throw new java.io.UncheckedIOException(failure);
-      }
-    };
   }
 }

@@ -8,23 +8,14 @@ import io.github.evildarkarchon.jbsa.internal.io.IoContext;
 import io.github.evildarkarchon.jbsa.internal.io.OperationSession;
 import io.github.evildarkarchon.jbsa.internal.io.ResourceBudget;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.AclEntry;
-import java.nio.file.attribute.AclEntryPermission;
-import java.nio.file.attribute.AclEntryType;
-import java.nio.file.attribute.AclFileAttributeView;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.nio.file.attribute.UserPrincipal;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.Test;
@@ -59,11 +50,14 @@ class PackSourcesTest {
     Path valid = Files.createDirectory(temporary.resolve("valid"));
     Files.writeString(valid.resolve("kept.txt"), "kept");
 
-    Runnable restoreFile = denyPermission(unreadableFile, AclEntryPermission.READ_DATA);
-    Runnable restoreDir = denyPermission(unreadableDir, AclEntryPermission.LIST_DIRECTORY);
+    Runnable restoreFile = TestFilePermissions.denyRead(unreadableFile);
+    Runnable restoreDir = TestFilePermissions.denyListing(unreadableDir);
     try {
-      assumeTrue(isReadDenied(unreadableFile), "Host reads a file this test denied");
-      assumeTrue(isListingDenied(unreadableDir), "Host lists a directory this test denied");
+      assumeTrue(
+          TestFilePermissions.isReadDenied(unreadableFile), "Host reads a file this test denied");
+      assumeTrue(
+          TestFilePermissions.isListingDenied(unreadableDir),
+          "Host lists a directory this test denied");
 
       List<PackSources.Entry> entries =
           planOmit(
@@ -88,6 +82,7 @@ class PackSourcesTest {
    * Omits symlinks and POSIX FIFOs (non-regular/non-directory roots) under UnusableSources.OMIT.
    */
   @Test
+  // POSIX symlinks and mkfifo special files require a Linux/POSIX host.
   @EnabledOnOs(OS.LINUX)
   void omitsPosixSymlinksAndFifosUnderOmit() throws Exception {
     Path targetDir = Files.createDirectory(temporary.resolve("target-dir"));
@@ -131,9 +126,11 @@ class PackSourcesTest {
     Path valid = Files.createDirectory(temporary.resolve("valid"));
     Files.writeString(valid.resolve("ok.txt"), "ok");
 
-    Runnable restore = denyPermission(lockedChild, AclEntryPermission.LIST_DIRECTORY);
+    Runnable restore = TestFilePermissions.denyListing(lockedChild);
     try {
-      assumeTrue(isListingDenied(lockedChild), "Host lists a directory this test denied");
+      assumeTrue(
+          TestFilePermissions.isListingDenied(lockedChild),
+          "Host lists a directory this test denied");
       ArchiveException failure =
           assertThrows(
               ArchiveException.class,
@@ -267,63 +264,5 @@ class PackSourcesTest {
       session.begin();
       return PackSources.plan(request, session, budget, charset);
     }
-  }
-
-  private static boolean isListingDenied(Path directory) {
-    try (var listing = Files.newDirectoryStream(directory)) {
-      listing.iterator().hasNext();
-      return false;
-    } catch (IOException expected) {
-      return true;
-    }
-  }
-
-  private static boolean isReadDenied(Path file) {
-    try (var input = Files.newInputStream(file)) {
-      input.read();
-      return false;
-    } catch (IOException expected) {
-      return true;
-    }
-  }
-
-  private static Runnable denyPermission(Path path, AclEntryPermission windowsPermission)
-      throws IOException {
-    var posix =
-        Files.getFileStore(path).supportsFileAttributeView("posix")
-            ? Files.getPosixFilePermissions(path)
-            : null;
-    if (posix != null) {
-      Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("---------"));
-      return () -> {
-        try {
-          Files.setPosixFilePermissions(path, posix);
-        } catch (IOException failure) {
-          throw new UncheckedIOException(failure);
-        }
-      };
-    }
-    AclFileAttributeView view = Files.getFileAttributeView(path, AclFileAttributeView.class);
-    UserPrincipal user =
-        path.getFileSystem()
-            .getUserPrincipalLookupService()
-            .lookupPrincipalByName(System.getProperty("user.name"));
-    List<AclEntry> original = view.getAcl();
-    List<AclEntry> denied = new ArrayList<>();
-    denied.add(
-        AclEntry.newBuilder()
-            .setType(AclEntryType.DENY)
-            .setPrincipal(user)
-            .setPermissions(Set.of(windowsPermission))
-            .build());
-    denied.addAll(original);
-    view.setAcl(denied);
-    return () -> {
-      try {
-        view.setAcl(original);
-      } catch (IOException failure) {
-        throw new UncheckedIOException(failure);
-      }
-    };
   }
 }
