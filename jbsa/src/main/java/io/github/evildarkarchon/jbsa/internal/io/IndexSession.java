@@ -231,7 +231,8 @@ public final class IndexSession {
 
   /** Reads the fixed recognition prefix without charging it again as parsed format metadata. */
   public ByteBuffer readSelectors(int length) throws IOException {
-    if (length < 0 || length > 36) throw new IllegalArgumentException("Selector extent");
+    if (length < 0 || length > Detection.SELECTOR_BYTES)
+      throw new IllegalArgumentException("Selector extent");
     ByteBuffer result = ByteBuffer.allocate(length).order(java.nio.ByteOrder.LITTLE_ENDIAN);
     input.readExact(0, result);
     return result.flip();

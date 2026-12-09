@@ -376,7 +376,7 @@ record Invocation(
                 archiveFlags,
                 fileFlags,
                 Map.of(),
-                profile.isPresent()
+                profile.equals(Optional.of(CompatibilityProfile.BSARCH_1_0_V1))
                     ? PackOptions.UnusableSources.OMIT
                     : PackOptions.UnusableSources.FAIL),
             family,

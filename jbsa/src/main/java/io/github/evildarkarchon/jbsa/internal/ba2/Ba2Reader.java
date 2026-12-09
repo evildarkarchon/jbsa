@@ -117,6 +117,8 @@ public final class Ba2Reader {
             context);
     recordsEnd = shape.recordsEndKnownBeforeWalk ? minimumEnd : headerSize;
     session.declareEntries(count);
+    // Declared before the entry loop so zero-entry DDS BA2 archives still carry their target.
+    if (shape instanceof Dx10 dx10) session.ddsTarget(dx10.target);
     named = nameOffset > 0 && nameOffset < session.size();
     if (!named)
       session.noncanonical(
@@ -377,8 +379,6 @@ public final class Ba2Reader {
 
     @Override
     ArchiveMetadata metadata(long count, long nameOffset, OptionalLong extraHeader) {
-      // Reported outside walk() so zero-entry DDS BA2 archives still carry their resolved target.
-      session.ddsTarget(target);
       return new ArchiveMetadata.DdsBa2(family, archiveEncoding, count, nameOffset, extraHeader);
     }
   }

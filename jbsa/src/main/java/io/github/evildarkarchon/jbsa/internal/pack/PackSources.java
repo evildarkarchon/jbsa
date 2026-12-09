@@ -3,7 +3,6 @@ package io.github.evildarkarchon.jbsa.internal.pack;
 import io.github.evildarkarchon.jbsa.*;
 import io.github.evildarkarchon.jbsa.internal.io.*;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.file.*;
@@ -181,14 +180,11 @@ public final class PackSources {
    * following a final-component indirection.
    */
   private static ArchiveDetection detectSource(IoContext context) throws IOException {
-    ByteBuffer prefix;
     try (ArchiveInput source = ArchiveInput.openSource(context)) {
-      prefix = ByteBuffer.allocate((int) Math.min(36L, source.size()));
-      source.readExact(0, prefix);
+      return Detection.recognize(source);
     } catch (IOException cause) {
       throw context.structure(cause);
     }
-    return Detection.recognize(Arrays.copyOf(prefix.array(), prefix.position()));
   }
 
   /**
