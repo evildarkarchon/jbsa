@@ -6,6 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -22,8 +23,11 @@ final class DdsBa2ReaderTest {
       byte[] bytes = twoChunks();
       ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putInt(4, version);
       Path path = Files.write(directory.resolve("fallout4-" + version + ".ba2"), bytes);
+      assertEquals(
+          Optional.of(DdsTarget.PC), BethesdaArchives.standard().inspect(path).ddsTarget());
       try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard());
           EntryContent content = archive.entry(0).openContent()) {
+        assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
         assertEquals(ArchiveFamily.FO4_DDS_BA2, archive.inspection().metadata().family());
         assertEquals(
             new WireVersion(version),
@@ -48,8 +52,11 @@ final class DdsBa2ReaderTest {
     for (byte[] bytes :
         new byte[][] {starfieldFixture(2, 0, zlib), starfieldFixture(3, 3, rawLz4)}) {
       Path path = Files.write(directory.resolve("starfield-" + bytes[4] + ".ba2"), bytes);
+      assertEquals(
+          Optional.of(DdsTarget.PC), BethesdaArchives.standard().inspect(path).ddsTarget());
       try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard());
           EntryContent content = archive.entry(0).openContent()) {
+        assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
         assertEquals(ArchiveFamily.STARFIELD_DDS_BA2, archive.inspection().metadata().family());
         assertEquals(
             Byte.toUnsignedInt(bytes[4]),
@@ -90,8 +97,11 @@ final class DdsBa2ReaderTest {
             java.util.Optional.of(CompatibilityProfile.BSARCH_1_0_V1),
             ResourceLimits.standard(),
             java.util.Optional.empty());
+    assertEquals(
+        Optional.of(DdsTarget.PC), BethesdaArchives.standard().inspect(path, profile).ddsTarget());
     try (OpenArchive archive = BethesdaArchives.standard().open(path, profile);
         EntryContent content = archive.entry(0).openContent()) {
+      assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
       assertEquals(DetectionStatus.UNSUPPORTED_VARIANT, archive.inspection().detection().status());
       assertEquals(
           ArchiveDisposition.TOLERATED_NONCANONICAL,
@@ -107,8 +117,10 @@ final class DdsBa2ReaderTest {
   @Test
   void reconstructsStoredTexture() throws Exception {
     Path path = Files.write(directory.resolve("texture.ba2"), fixture());
+    assertEquals(Optional.of(DdsTarget.PC), BethesdaArchives.standard().inspect(path).ddsTarget());
     try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard());
         EntryContent content = archive.entry(0).openContent()) {
+      assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
       assertEquals(136, archive.entry(0).metadata().decodedSize());
       assertEquals(8, archive.entry(0).metadata().storedSize());
       assertTrue(
@@ -161,12 +173,13 @@ final class DdsBa2ReaderTest {
     bytes[47] = 13;
     Path path = Files.write(directory.resolve("pc.ba2"), bytes);
     OpenOptions options =
-        new OpenOptions(
-            java.util.Optional.empty(),
-            ResourceLimits.standard(),
-            java.util.Optional.of(DdsTarget.XBOX));
+        new OpenOptions(Optional.empty(), ResourceLimits.standard(), Optional.of(DdsTarget.XBOX));
+    assertEquals(
+        Optional.of(DdsTarget.XBOX),
+        BethesdaArchives.standard().inspect(path, options).ddsTarget());
     try (OpenArchive archive = BethesdaArchives.standard().open(path, options);
         EntryContent content = archive.entry(0).openContent()) {
+      assertEquals(Optional.of(DdsTarget.XBOX), archive.inspection().ddsTarget());
       assertEquals(172, archive.entry(0).metadata().decodedSize());
       ByteBuffer output = ByteBuffer.allocate(173).order(ByteOrder.LITTLE_ENDIAN);
       while (content.read(output) >= 0) {}
@@ -178,25 +191,124 @@ final class DdsBa2ReaderTest {
 
   /** Qualified filename inference applies only when the caller has not selected a target. */
   @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
   void profileInfersXboxWithoutOverridingExplicitPc() throws Exception {
-    org.junit.jupiter.api.Assumptions.assumeTrue(
-        System.getProperty("os.name").startsWith("Windows"));
-    Path path = Files.write(directory.resolve("textures_xbox.ba2"), fixture());
+    byte[] zlib = java.util.HexFormat.of().parseHex("7801010800f7ff070000000000000000400008");
     OpenOptions inferred =
         new OpenOptions(
-            java.util.Optional.of(CompatibilityProfile.BSARCH_1_0_V1),
+            Optional.of(CompatibilityProfile.BSARCH_1_0_V1),
             ResourceLimits.standard(),
-            java.util.Optional.empty());
-    try (OpenArchive archive = BethesdaArchives.standard().open(path, inferred)) {
-      assertEquals(172, archive.entry(0).metadata().decodedSize());
-    }
+            Optional.empty());
     OpenOptions explicit =
         new OpenOptions(
-            inferred.compatibilityProfile(),
-            inferred.resourceLimits(),
-            java.util.Optional.of(DdsTarget.PC));
-    try (OpenArchive archive = BethesdaArchives.standard().open(path, explicit)) {
-      assertEquals(136, archive.entry(0).metadata().decodedSize());
+            inferred.compatibilityProfile(), inferred.resourceLimits(), Optional.of(DdsTarget.PC));
+    for (var entry :
+        java.util.Map.of(
+                "textures_xbox.ba2", fixture(),
+                "starfield_xbox.ba2", starfieldFixture(2, 0, zlib))
+            .entrySet()) {
+      Path path = Files.write(directory.resolve(entry.getKey()), entry.getValue());
+      assertEquals(
+          Optional.of(DdsTarget.XBOX),
+          BethesdaArchives.standard().inspect(path, inferred).ddsTarget());
+      try (OpenArchive archive = BethesdaArchives.standard().open(path, inferred)) {
+        assertEquals(Optional.of(DdsTarget.XBOX), archive.inspection().ddsTarget());
+        assertEquals(172, archive.entry(0).metadata().decodedSize());
+      }
+      assertEquals(
+          Optional.of(DdsTarget.PC),
+          BethesdaArchives.standard().inspect(path, explicit).ddsTarget());
+      try (OpenArchive archive = BethesdaArchives.standard().open(path, explicit)) {
+        assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
+        assertEquals(136, archive.entry(0).metadata().decodedSize());
+      }
+    }
+  }
+
+  /**
+   * Safe default inspection never infers Xbox from filenames, while explicit Xbox always applies.
+   */
+  @Test
+  void doesNotInferXboxFromFilenameWithoutProfile() throws Exception {
+    byte[] zlib = java.util.HexFormat.of().parseHex("7801010800f7ff070000000000000000400008");
+    OpenOptions explicitXbox =
+        new OpenOptions(Optional.empty(), ResourceLimits.standard(), Optional.of(DdsTarget.XBOX));
+    for (var entry :
+        java.util.Map.of(
+                "fo4_xbox.ba2", fixture(),
+                "sf1_xbox.ba2", starfieldFixture(2, 0, zlib))
+            .entrySet()) {
+      Path path = Files.write(directory.resolve(entry.getKey()), entry.getValue());
+      assertEquals(
+          Optional.of(DdsTarget.PC), BethesdaArchives.standard().inspect(path).ddsTarget());
+      try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard())) {
+        assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
+        assertEquals(136, archive.entry(0).metadata().decodedSize());
+      }
+      assertEquals(
+          Optional.of(DdsTarget.XBOX),
+          BethesdaArchives.standard().inspect(path, explicitXbox).ddsTarget());
+      try (OpenArchive archive = BethesdaArchives.standard().open(path, explicitXbox)) {
+        assertEquals(Optional.of(DdsTarget.XBOX), archive.inspection().ddsTarget());
+        assertEquals(172, archive.entry(0).metadata().decodedSize());
+      }
+    }
+  }
+
+  /** Zero-entry DDS BA2 archives still resolve and expose their reconstruction DDS target. */
+  @Test
+  void reportsResolvedDdsTargetForZeroEntryDdsBa2() throws Exception {
+    OpenOptions explicitXbox =
+        new OpenOptions(Optional.empty(), ResourceLimits.standard(), Optional.of(DdsTarget.XBOX));
+    for (var entry :
+        java.util.Map.of(
+                "empty-fo4.ba2", emptyDdsFixture(1),
+                "empty-sf1.ba2", emptyDdsFixture(2))
+            .entrySet()) {
+      Path path = Files.write(directory.resolve(entry.getKey()), entry.getValue());
+      ArchiveInspection standardInspect = BethesdaArchives.standard().inspect(path);
+      assertTrue(standardInspect.entries().isEmpty());
+      assertEquals(Optional.of(DdsTarget.PC), standardInspect.ddsTarget());
+      try (OpenArchive archive = BethesdaArchives.standard().open(path, OpenOptions.standard())) {
+        assertTrue(archive.inspection().entries().isEmpty());
+        assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
+      }
+      ArchiveInspection xboxInspect = BethesdaArchives.standard().inspect(path, explicitXbox);
+      assertTrue(xboxInspect.entries().isEmpty());
+      assertEquals(Optional.of(DdsTarget.XBOX), xboxInspect.ddsTarget());
+      try (OpenArchive archive = BethesdaArchives.standard().open(path, explicitXbox)) {
+        assertTrue(archive.inspection().entries().isEmpty());
+        assertEquals(Optional.of(DdsTarget.XBOX), archive.inspection().ddsTarget());
+      }
+    }
+  }
+
+  /** Zero-entry DDS BA2 archives honor profile filename inference and explicit PC overrides. */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void profileInfersXboxForZeroEntryDdsBa2() throws Exception {
+    Path path = Files.write(directory.resolve("empty_xbox.ba2"), emptyDdsFixture(1));
+    OpenOptions inferred =
+        new OpenOptions(
+            Optional.of(CompatibilityProfile.BSARCH_1_0_V1),
+            ResourceLimits.standard(),
+            Optional.empty());
+    OpenOptions explicitPc =
+        new OpenOptions(
+            inferred.compatibilityProfile(), inferred.resourceLimits(), Optional.of(DdsTarget.PC));
+    assertEquals(
+        Optional.of(DdsTarget.XBOX),
+        BethesdaArchives.standard().inspect(path, inferred).ddsTarget());
+    try (OpenArchive archive = BethesdaArchives.standard().open(path, inferred)) {
+      assertEquals(Optional.of(DdsTarget.XBOX), archive.inspection().ddsTarget());
+    }
+    assertEquals(
+        Optional.of(DdsTarget.PC),
+        BethesdaArchives.standard().inspect(path, explicitPc).ddsTarget());
+    try (OpenArchive archive = BethesdaArchives.standard().open(path, explicitPc)) {
+      assertEquals(Optional.of(DdsTarget.PC), archive.inspection().ddsTarget());
     }
   }
 
@@ -396,6 +508,15 @@ final class DdsBa2ReaderTest {
         .put((byte) 0);
     b.putLong(72).putInt(0).putInt(8).putShort((short) 0).putShort((short) 0).putInt(0xbaadf00d);
     b.putLong(7);
+    return b.array();
+  }
+
+  /** Builds a zero-entry DDS BA2 header for Fallout 4 (v1) or Starfield (v2). */
+  private static byte[] emptyDdsFixture(int version) {
+    int headerSize = version == 2 ? 32 : 24;
+    ByteBuffer b = ByteBuffer.allocate(headerSize).order(ByteOrder.LITTLE_ENDIAN);
+    b.putInt(0x58445442).putInt(version).putInt(0x30315844).putInt(0).putLong(0);
+    if (version == 2) b.putLong(1);
     return b.array();
   }
 

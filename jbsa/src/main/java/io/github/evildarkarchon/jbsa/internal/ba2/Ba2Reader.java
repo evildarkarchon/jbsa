@@ -377,6 +377,8 @@ public final class Ba2Reader {
 
     @Override
     ArchiveMetadata metadata(long count, long nameOffset, OptionalLong extraHeader) {
+      // Reported outside walk() so zero-entry DDS BA2 archives still carry their resolved target.
+      session.ddsTarget(target);
       return new ArchiveMetadata.DdsBa2(family, archiveEncoding, count, nameOffset, extraHeader);
     }
   }

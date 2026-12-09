@@ -229,7 +229,10 @@ _Source decision: [accepted extraction destination, replacement, and containment
 Archive information **MUST** begin with a stable, locale-independent summary
 containing the supplied archive path, Archive Family, applicable wire version,
 subtype and compression method, entry count, compressed-entry count and codec,
-applicable target, and applicable archive and file flags.
+applicable resolved reconstruction DDS Target taken directly from the detached
+`ArchiveInspection` under [JBSA-LIB-006](library-interface.md#jbsa-lib-006)
+without re-inferring target selection in the CLI, and applicable archive and
+file flags.
 
 `-list` **MUST** then emit each entry display name retained under
 [JBSA-LIB-006](library-interface.md#jbsa-lib-006), including a required marked
@@ -241,7 +244,7 @@ DDS dimensions, DXGI format, cubemap state, mip ranges, and logical chunk facts.
 Record labels and order **MUST** be stable. Padding, exact whitespace, and
 explanatory prose **MUST NOT** be conformance fields.
 
-_Source decisions: [accepted information, list, and dump records](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947)._
+_Source decisions: [accepted information, list, and dump records](https://github.com/evildarkarchon/jbsa/issues/16#issuecomment-5521258247), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [resolved DDS Target on ArchiveInspection](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-CLI-010
 

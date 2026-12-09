@@ -225,6 +225,9 @@ class MainTest {
     assertTrue(dumped.output().contains("Mip range: 0..0"));
     Path xboxNamed = temporary.resolve("dds_xbox.ba2");
     Files.copy(archive, xboxNamed);
+    Result safeXboxInfo = run(xboxNamed.toString());
+    assertEquals(0, safeXboxInfo.status(), safeXboxInfo.error());
+    assertTrue(safeXboxInfo.output().contains("Target: PC"), safeXboxInfo.output());
     Result xboxInfo = run("--compatibility-profile=bsarch-1.0/v1", xboxNamed.toString());
     assertEquals(0, xboxInfo.status(), xboxInfo.error());
     assertTrue(xboxInfo.output().contains("Target: XBOX"), xboxInfo.output());
@@ -233,6 +236,71 @@ class MainTest {
     Result invalid = run("pack", source.getParent().toString(), rejected.toString(), "-fo4dds");
     assertEquals(1, invalid.status(), invalid.error());
     assertTrue(Files.notExists(rejected));
+  }
+
+  /**
+   * Safe CLI inspection renders Target: PC from ArchiveInspection even for _xbox.-named FO4 and
+   * Starfield DDS BA2 archives and omits Target: for non-DDS archives.
+   */
+  @Test
+  void inspectRendersResolvedPcTargetWithoutProfileForDdsArchives() throws Exception {
+    Path source = Files.createDirectories(temporary.resolve("dds-target-input/Textures"));
+    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    bytes
+        .putInt(0, 0x20534444)
+        .putInt(4, 124)
+        .putInt(12, 1)
+        .putInt(16, 1)
+        .putInt(28, 1)
+        .putInt(76, 32)
+        .putInt(80, 4)
+        .putInt(84, 0x31545844);
+    Files.write(source.resolve("Small.dds"), bytes.array());
+    for (String selector : List.of("-fo4dds", "-sf1dds")) {
+      Path archive = temporary.resolve("safe" + selector + "_xbox.ba2");
+      Result packed = run("pack", source.getParent().toString(), archive.toString(), selector);
+      assertEquals(0, packed.status(), packed.error());
+      Result inspected = run(archive.toString());
+      assertEquals(0, inspected.status(), inspected.error());
+      assertTrue(inspected.output().contains("Target: PC"), inspected.output());
+    }
+    Path generalArchive = temporary.resolve("safe-general.ba2");
+    Result packedGeneral =
+        run("pack", source.getParent().toString(), generalArchive.toString(), "-fo4");
+    assertEquals(0, packedGeneral.status(), packedGeneral.error());
+    Result inspectedGeneral = run(generalArchive.toString());
+    assertEquals(0, inspectedGeneral.status(), inspectedGeneral.error());
+    assertFalse(inspectedGeneral.output().contains("Target:"), inspectedGeneral.output());
+  }
+
+  /** Profiled CLI inspection renders Target: XBOX for _xbox.-named Starfield DDS archives too. */
+  @Test
+  // The compatibility profile reads the Windows active ANSI code page (GetACP).
+  @EnabledOnOs(OS.WINDOWS)
+  void profileInspectRendersResolvedTargetForStarfieldDdsArchives() throws Exception {
+    Path source = Files.createDirectories(temporary.resolve("sf-dds-target-input/Textures"));
+    var bytes = java.nio.ByteBuffer.allocate(136).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    bytes
+        .putInt(0, 0x20534444)
+        .putInt(4, 124)
+        .putInt(12, 1)
+        .putInt(16, 1)
+        .putInt(28, 1)
+        .putInt(76, 32)
+        .putInt(80, 4)
+        .putInt(84, 0x31545844);
+    Files.write(source.resolve("Small.dds"), bytes.array());
+    Path archive = temporary.resolve("sf1-dds.ba2");
+    Result packed = run("pack", source.getParent().toString(), archive.toString(), "-sf1dds");
+    assertEquals(0, packed.status(), packed.error());
+    Result pcInfo = run("--compatibility-profile=bsarch-1.0/v1", archive.toString());
+    assertEquals(0, pcInfo.status(), pcInfo.error());
+    assertTrue(pcInfo.output().contains("Target: PC"), pcInfo.output());
+    Path xboxArchive = temporary.resolve("sf1-dds_xbox.ba2");
+    Files.copy(archive, xboxArchive);
+    Result xboxInfo = run("--compatibility-profile=bsarch-1.0/v1", xboxArchive.toString());
+    assertEquals(0, xboxInfo.status(), xboxInfo.error());
+    assertTrue(xboxInfo.output().contains("Target: XBOX"), xboxInfo.output());
   }
 
   /** General BA2 commands expose compressed payloads through the public process boundary. */

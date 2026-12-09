@@ -121,7 +121,17 @@ General BA2, and DDS BA2 facts without exposing parser, codec, or provider
 implementations. Exact fields and canonical encoder ordering remain owned by the
 [Archive Family specifications](README.md#specification-index).
 
-_Source decisions: [accepted public metadata model](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [normalized-name-identity clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179517), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947)._
+Detached `ArchiveInspection` **MUST** expose an optional resolved reconstruction
+`DdsTarget` that is present if and only if its archive metadata is
+`ArchiveMetadata.DdsBa2` (reporting the exact `DdsTarget` resolved from
+`OpenOptions` and any active Compatibility Profile for canonical DDS header
+reconstruction) and empty for every other Archive Family. `ArchiveMetadata.DdsBa2`
+itself **MUST** remain purely wire envelope facts independent of `OpenOptions`.
+Constructing an `ArchiveInspection` whose `ddsTarget` presence disagrees with
+whether its metadata is `ArchiveMetadata.DdsBa2` **MUST** fail as an unchecked
+programmer contract violation (`IllegalArgumentException`).
+
+_Source decisions: [accepted public metadata model](https://github.com/evildarkarchon/jbsa/issues/9#issuecomment-5519230103), [normalized-name-identity clarification](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924179517), [undecodable-wire-name review](https://github.com/evildarkarchon/jbsa/pull/61#discussion_r3924812807), [accepted `0.9.0` review clarifications](https://github.com/evildarkarchon/jbsa/issues/24#issuecomment-5532860947), [resolved DDS Target on ArchiveInspection](https://github.com/evildarkarchon/jbsa/issues/140)._
 
 ## JBSA-LIB-007
 

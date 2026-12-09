@@ -134,7 +134,7 @@ final class CliApplication {
         }
         case "inspect" -> {
           ArchiveInspection inspection = archives.inspect(invocation.archive(), options);
-          renderInspection(invocation, inspection, options, output);
+          renderInspection(invocation, inspection, output);
           renderDiagnostics(inspection.assessment().diagnostics(), diagnostics);
         }
         case "pack", "unpack" -> {
@@ -344,10 +344,7 @@ final class CliApplication {
 
   /** Renders stable archive headers and serialized entry facts from detached library metadata. */
   private static void renderInspection(
-      Invocation invocation,
-      ArchiveInspection inspection,
-      OpenOptions options,
-      PrintStream output) {
+      Invocation invocation, ArchiveInspection inspection, PrintStream output) {
     output.println("Archive: " + invocation.archive());
     output.println("Family: " + inspection.metadata().family());
     inspection
@@ -380,7 +377,7 @@ final class CliApplication {
     if (inspection.metadata() instanceof ArchiveMetadata.DdsBa2 metadata) {
       output.println("Version: " + metadata.encoding().wireVersion().orElseThrow().value());
       output.println("Subtype: DX10");
-      output.println("Target: " + reconstructionTarget(invocation.archive(), options));
+      output.println("Target: " + inspection.ddsTarget().orElseThrow());
       output.println("Filename table offset: " + metadata.fileNameTableOffset());
       renderUnknownHeaderValue(metadata.unknownValueAt24(), output);
     }
@@ -490,17 +487,6 @@ final class CliApplication {
   private static void renderUnknownHeaderValue(OptionalLong value, PrintStream output) {
     value.ifPresent(
         header -> output.println("Unknown value at 24: " + Long.toUnsignedString(header)));
-  }
-
-  /**
-   * Reports the same explicit-or-qualified DDS reconstruction choice used by the archive reader.
-   */
-  private static DdsTarget reconstructionTarget(Path archive, OpenOptions options) {
-    if (options.ddsTarget().isPresent()) return options.ddsTarget().orElseThrow();
-    return options.compatibilityProfile().isPresent()
-            && archive.getFileName().toString().toLowerCase(Locale.ROOT).contains("_xbox.")
-        ? DdsTarget.XBOX
-        : DdsTarget.PC;
   }
 
   /** Preserves library diagnostic order, severity, structured locations and canonical values. */

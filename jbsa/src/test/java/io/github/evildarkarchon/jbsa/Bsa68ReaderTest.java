@@ -36,6 +36,7 @@ final class Bsa68ReaderTest {
                 .replace("6200 07", "6200 " + (embedded ? "03615c62 " : "") + payload);
         try (OpenArchive archive =
             BethesdaArchives.standard().open(literal(fixture), OpenOptions.standard())) {
+          assertTrue(archive.inspection().ddsTarget().isEmpty());
           EntryMetadata metadata = archive.entry(0).metadata();
           assertEquals(ArchiveFamily.FO3_FNV_SKYRIM_LE_BSA, metadata.family());
           assertEquals(0x68, metadata.encoding().wireVersion().orElseThrow().value());
