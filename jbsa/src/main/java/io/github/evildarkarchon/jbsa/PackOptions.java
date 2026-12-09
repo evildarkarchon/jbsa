@@ -10,8 +10,10 @@ import java.util.Objects;
  * an empty list applies no filter. Entry compression overrides address exact normalized identities
  * in the final post-overlay entry set. Unmatched identities and unsupported family codecs are
  * rejected before payload factories open. Overrides require a concrete codec choice; omit a key to
- * inherit global compression. TES3 does not support per-entry overrides. Packing and family/codec
- * policy checks occur when invoked.
+ * inherit global compression. TES3 does not support per-entry overrides. Unusable-source omission
+ * applies only to declared {@link PackSource.DetectedPath} roots and requires {@link
+ * CompatibilityProfile#BSARCH_1_0_V1} on {@link PackRequest}. Packing and family/codec policy
+ * checks occur when invoked.
  */
 public record PackOptions(
     List<String> inclusionMasks,
@@ -20,7 +22,8 @@ public record PackOptions(
     Splitting splitting,
     FlagSelection archiveFlags,
     FlagSelection fileFlags,
-    Map<NormalizedNameIdentity, Compression> entryCompression) {
+    Map<NormalizedNameIdentity, Compression> entryCompression,
+    UnusableSources unusableSources) {
   /** Copies masks and requires explicit choices; an empty individual mask is a programmer error. */
   public PackOptions {
     inclusionMasks = List.copyOf(inclusionMasks);
@@ -32,9 +35,36 @@ public record PackOptions(
     Objects.requireNonNull(archiveFlags, "archiveFlags");
     Objects.requireNonNull(fileFlags, "fileFlags");
     entryCompression = Map.copyOf(entryCompression);
+    Objects.requireNonNull(unusableSources, "unusableSources");
   }
 
-  /** Preserves the original constructor and global compression behavior without entry overrides. */
+  /**
+   * Preserves the 7-argument constructor with strict unusable-source admission ({@link
+   * UnusableSources#FAIL}).
+   */
+  public PackOptions(
+      List<String> inclusionMasks,
+      Compression compression,
+      boolean sharing,
+      Splitting splitting,
+      FlagSelection archiveFlags,
+      FlagSelection fileFlags,
+      Map<NormalizedNameIdentity, Compression> entryCompression) {
+    this(
+        inclusionMasks,
+        compression,
+        sharing,
+        splitting,
+        archiveFlags,
+        fileFlags,
+        entryCompression,
+        UnusableSources.FAIL);
+  }
+
+  /**
+   * Preserves the original constructor with global compression and strict unusable-source admission
+   * ({@link UnusableSources#FAIL}).
+   */
   public PackOptions(
       List<String> inclusionMasks,
       Compression compression,
@@ -42,7 +72,15 @@ public record PackOptions(
       Splitting splitting,
       FlagSelection archiveFlags,
       FlagSelection fileFlags) {
-    this(inclusionMasks, compression, sharing, splitting, archiveFlags, fileFlags, Map.of());
+    this(
+        inclusionMasks,
+        compression,
+        sharing,
+        splitting,
+        archiveFlags,
+        fileFlags,
+        Map.of(),
+        UnusableSources.FAIL);
   }
 
   /**
@@ -96,5 +134,19 @@ public record PackOptions(
      * profile.
      */
     record LegacyPerEntry() implements Splitting {}
+  }
+
+  /**
+   * Disposition of unusable declared {@link PackSource.DetectedPath} roots during pack preflight.
+   */
+  public enum UnusableSources {
+    /** Fail preflight on any absent, non-regular, indirection, unreadable, or malformed source. */
+    FAIL,
+    /**
+     * Omit unusable declared {@link PackSource.DetectedPath} roots under {@link
+     * CompatibilityProfile#BSARCH_1_0_V1}, while still enforcing output-overlap, policy,
+     * capability, cancellation, and descendant source failures.
+     */
+    OMIT
   }
 }

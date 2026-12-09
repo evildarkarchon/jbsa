@@ -25,9 +25,9 @@ public record PackRequest(
     Optional<DdsTarget> ddsTarget) {
   /**
    * Copies ordered sources and validates programmer contracts. DDS families require exactly one
-   * encode target; all other families prohibit it. Legacy splitting requires the complete
-   * registered compatibility bundle. This does not inspect source paths or invoke generated payload
-   * factories.
+   * encode target; all other families prohibit it. Legacy splitting and omitting unusable sources
+   * require the complete registered compatibility bundle. This does not inspect source paths or
+   * invoke generated payload factories.
    */
   public PackRequest {
     Objects.requireNonNull(destination, "destination");
@@ -48,6 +48,11 @@ public record PackRequest(
     if (options.splitting() instanceof PackOptions.Splitting.LegacyPerEntry
         && !compatibilityProfile.equals(Optional.of(CompatibilityProfile.BSARCH_1_0_V1))) {
       throw new IllegalArgumentException("Legacy splitting requires the bsarch-1.0/v1 profile");
+    }
+    if (options.unusableSources() == PackOptions.UnusableSources.OMIT
+        && !compatibilityProfile.equals(Optional.of(CompatibilityProfile.BSARCH_1_0_V1))) {
+      throw new IllegalArgumentException(
+          "Omitting unusable sources requires the bsarch-1.0/v1 profile");
     }
   }
 

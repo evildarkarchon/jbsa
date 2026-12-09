@@ -168,6 +168,70 @@ final class PublicRequestContractIT {
                 WorkerSelection.AUTOMATIC,
                 legacy,
                 Optional.empty()));
+    assertEquals(PackOptions.UnusableSources.FAIL, PackOptions.standard().unusableSources());
+    assertEquals(PackOptions.UnusableSources.FAIL, choices.unusableSources());
+    PackOptions sevenArg =
+        new PackOptions(
+            List.of(),
+            PackOptions.Compression.FAMILY_DEFAULT,
+            true,
+            new PackOptions.Splitting.FamilyDefault(),
+            FlagSelection.AUTOMATIC,
+            FlagSelection.AUTOMATIC,
+            java.util.Map.of());
+    assertEquals(PackOptions.UnusableSources.FAIL, sevenArg.unusableSources());
+    assertThrows(
+        NullPointerException.class,
+        () ->
+            new PackOptions(
+                List.of(),
+                PackOptions.Compression.FAMILY_DEFAULT,
+                true,
+                new PackOptions.Splitting.FamilyDefault(),
+                FlagSelection.AUTOMATIC,
+                FlagSelection.AUTOMATIC,
+                java.util.Map.of(),
+                null));
+    PackOptions omit =
+        new PackOptions(
+            List.of(),
+            PackOptions.Compression.FAMILY_DEFAULT,
+            true,
+            new PackOptions.Splitting.FamilyDefault(),
+            FlagSelection.AUTOMATIC,
+            FlagSelection.AUTOMATIC,
+            java.util.Map.of(),
+            PackOptions.UnusableSources.OMIT);
+    assertEquals(PackOptions.UnusableSources.OMIT, omit.unusableSources());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new PackRequest(
+                Path.of("out"),
+                ArchiveFamily.TES3_BSA,
+                ArchiveEncoding.tes3(),
+                Optional.empty(),
+                List.of(),
+                TargetPolicy.FAIL,
+                DiagnosticPolicy.standard(),
+                ResourceLimits.standard(),
+                WorkerSelection.AUTOMATIC,
+                omit,
+                Optional.empty()));
+    assertDoesNotThrow(
+        () ->
+            new PackRequest(
+                Path.of("out"),
+                ArchiveFamily.TES3_BSA,
+                ArchiveEncoding.tes3(),
+                Optional.of(CompatibilityProfile.BSARCH_1_0_V1),
+                List.of(),
+                TargetPolicy.FAIL,
+                DiagnosticPolicy.standard(),
+                ResourceLimits.standard(),
+                WorkerSelection.AUTOMATIC,
+                omit,
+                Optional.empty()));
   }
 
   /**
