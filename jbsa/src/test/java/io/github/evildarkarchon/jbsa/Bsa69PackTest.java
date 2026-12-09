@@ -321,7 +321,7 @@ final class Bsa69PackTest {
       // The profile names the provider that decoded: native on Windows x64, portable elsewhere.
       assertEquals(
           switch (Lz4Runtime.selected()) {
-            case NATIVE -> "jbsa-bsa-069-lz4-v1";
+            case NATIVE -> "jbsa-bsa-069-lz4-v2";
             case PORTABLE -> "jbsa-bsa-069-lz4-portable-v1";
           },
           failure.diagnostics().getFirst().values().get("profile"));

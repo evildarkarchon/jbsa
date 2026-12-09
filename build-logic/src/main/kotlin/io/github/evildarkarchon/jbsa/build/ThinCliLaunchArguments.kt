@@ -6,6 +6,7 @@ internal object ThinCliLaunchArguments {
     val JVM_ARGUMENTS =
         buildList {
             add("--illegal-native-access=deny")
+            add("--sun-misc-unsafe-memory-access=deny")
             add("-Dfile.encoding=UTF-8")
             if (System.getProperty("os.name", "").startsWith("Windows")) {
                 // The CLI's Win32 handler owns Ctrl+C without starting HotSpot shutdown first.

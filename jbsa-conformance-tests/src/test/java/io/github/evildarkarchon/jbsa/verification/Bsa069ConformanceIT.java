@@ -36,10 +36,10 @@ final class Bsa069ConformanceIT {
       manifest = stream.readAllBytes();
     }
     String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(manifest));
-    assertEquals("3eb01cfdf11f0052406682b4cb0ffd7814de095d7dd2a543ed9d9441fa41ef85", digest);
+    assertEquals("bb1463bdba2ca67928f6ff69d863323ce8caf261534715d8b06be590a982aad9", digest);
     assertTrue(
         new String(manifest, java.nio.charset.StandardCharsets.UTF_8)
-            .contains("\"profile_id\":\"jbsa-bsa-069-lz4-v1\""));
+            .contains("\"profile_id\":\"jbsa-bsa-069-lz4-v2\""));
     try (var stream =
         BethesdaArchives.class.getResourceAsStream("/META-INF/jbsa-bsa-069-lz4-profile.sha256")) {
       assertNotNull(stream);

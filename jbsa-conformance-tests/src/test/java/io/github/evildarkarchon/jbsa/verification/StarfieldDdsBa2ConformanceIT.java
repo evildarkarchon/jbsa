@@ -167,10 +167,10 @@ final class StarfieldDdsBa2ConformanceIT {
       assertNotNull(stream);
       byte[] manifest = stream.readAllBytes();
       assertEquals(
-          "9512e3246a202ecbf2249a394f0b8ded09d6acfd6388293c71b5321d17488e9a",
+          "5a9743c2cdd4965085368b7f57b4271455aa760db3bf0c661c92ddbfd52338ac",
           HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(manifest)));
       String profile = new String(manifest, java.nio.charset.StandardCharsets.UTF_8);
-      assertTrue(profile.contains("\"profile_id\":\"jbsa-starfield-dds-lz4-v1\""));
+      assertTrue(profile.contains("\"profile_id\":\"jbsa-starfield-dds-lz4-v2\""));
       assertTrue(profile.contains("\"level\":12"));
       assertTrue(profile.contains("\"blocks_per_chunk\":1"));
       assertTrue(profile.contains("\"complete_input\":true"));

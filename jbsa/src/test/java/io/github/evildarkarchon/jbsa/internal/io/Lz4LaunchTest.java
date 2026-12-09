@@ -31,6 +31,12 @@ final class Lz4LaunchTest {
         "CAPABILITY:native-configuration PORTABLE",
         launch(true, true, List.of("-Dorg.lwjgl.librarypath=does-not-exist"), "lz4"));
     assertEquals(
+        "CAPABILITY:native-configuration PORTABLE",
+        launch(true, true, List.of("-Dorg.lwjgl.system.memoryBackend=legacy"), "lz4"));
+    assertEquals(
+        "CAPABILITY:native-configuration PORTABLE",
+        launch(true, true, List.of("-Dorg.lwjgl.system.memoryBackend=ffm"), "lz4"));
+    assertEquals(
         "CAPABILITY:platform PORTABLE", launch(true, true, List.of("-Dos.arch=aarch64"), "lz4"));
   }
 
@@ -48,7 +54,7 @@ final class Lz4LaunchTest {
    */
   @Test
   void codecFailuresNameThePinnedProviderProfile() throws Exception {
-    assertEquals("ZLIB jbsa-lz4-v1 LZ4 jbsa-lz4-v1", launch(true, true, List.of(), "profiles"));
+    assertEquals("ZLIB jbsa-lz4-v2 LZ4 jbsa-lz4-v2", launch(true, true, List.of(), "profiles"));
     assertEquals(
         "ZLIB jbsa-lz4-portable-v1 LZ4 jbsa-lz4-portable-v1",
         launch(true, true, List.of("-Dorg.lwjgl.librarypath=does-not-exist"), "profiles"));
@@ -87,6 +93,7 @@ final class Lz4LaunchTest {
     var command = new ArrayList<String>();
     command.add(Path.of(System.getProperty("java.home"), "bin", "java.exe").toString());
     command.add("--illegal-native-access=deny");
+    command.add("--sun-misc-unsafe-memory-access=deny");
     if (grant)
       command.add(
           mode.equals("module")
@@ -109,18 +116,28 @@ final class Lz4LaunchTest {
               "io.github.evildarkarchon.jbsa/" + Lz4LaunchProbe.class.getName(),
               mode));
     } else command.addAll(List.of("-cp", classpath, Lz4LaunchProbe.class.getName(), mode));
-    Process process =
-        new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+    Path stderrFile = java.nio.file.Files.createTempFile("jbsa-lz4-probe-", ".err");
     try {
-      assertTrue(process.waitFor(30, TimeUnit.SECONDS), "native launch timed out");
-      String output =
-          new String(
-                  process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
-              .trim();
-      assertEquals(0, process.exitValue(), output);
-      return output;
+      Process process = new ProcessBuilder(command).redirectError(stderrFile.toFile()).start();
+      try {
+        assertTrue(process.waitFor(30, TimeUnit.SECONDS), "native launch timed out");
+        String output =
+            new String(
+                    process.getInputStream().readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8)
+                .trim();
+        String stderr =
+            java.nio.file.Files.readString(stderrFile, java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(0, process.exitValue(), output + "\n" + stderr);
+        assertFalse(
+            stderr.contains("sun.misc.Unsafe"),
+            "native launch must not invoke terminally deprecated sun.misc.Unsafe: " + stderr);
+        return output;
+      } finally {
+        process.destroyForcibly();
+      }
     } finally {
-      process.destroyForcibly();
+      java.nio.file.Files.deleteIfExists(stderrFile);
     }
   }
 }

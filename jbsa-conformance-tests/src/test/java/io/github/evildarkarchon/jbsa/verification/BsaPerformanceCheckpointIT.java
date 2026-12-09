@@ -127,12 +127,12 @@ final class BsaPerformanceCheckpointIT {
             + "Scratch is the enforced request ceiling; no observed peak is claimed.\n"
             + "No oracle timing comparison, JMH, confidence interval, or release qualification.\n"
             + "codec_profile_id="
-            + (version == 0x69 ? "jbsa-bsa-069-lz4-v1" : "jbsa-lz4-v1")
+            + (version == 0x69 ? "jbsa-bsa-069-lz4-v2" : "jbsa-lz4-v2")
             + "\n"
             + "codec_profile_sha256="
             + (version == 0x69
-                ? "3eb01cfdf11f0052406682b4cb0ffd7814de095d7dd2a543ed9d9441fa41ef85"
-                : "f7221b24458804a454716fb89bbad9f6b3947f8484158e3950e1608e93b4732e")
+                ? "bb1463bdba2ca67928f6ff69d863323ce8caf261534715d8b06be590a982aad9"
+                : "d4a22ce0034ced35ebd3521fb63b629645a685d06bc1a135b20b21fd3d04b530")
             + "\n"
             + "java.version="
             + System.getProperty("java.version")

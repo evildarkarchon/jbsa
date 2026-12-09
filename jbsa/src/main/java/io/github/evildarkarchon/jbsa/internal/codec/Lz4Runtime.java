@@ -12,14 +12,14 @@ import java.util.*;
  * portable provider otherwise, before any side effect, and never to switch afterwards.
  */
 public final class Lz4Runtime {
-  /** Opaque evidence identity of the native LWJGL/LZ4 1.10.0 profile. */
-  public static final String PROFILE = "jbsa-lz4-v1";
+  /** Opaque evidence identity of the native LWJGL/LZ4 1.10.0 profile (FFM memory backend). */
+  public static final String PROFILE = "jbsa-lz4-v2";
 
   /** Opaque evidence identity of the portable lz4-java profile; never conflated with native. */
   public static final String PORTABLE_PROFILE = "jbsa-lz4-portable-v1";
 
   /** Opaque evidence identity of the versioned-BSA 0x69 frame profile under the native provider. */
-  static final String BSA_FRAME_PROFILE = "jbsa-bsa-069-lz4-v1";
+  static final String BSA_FRAME_PROFILE = "jbsa-bsa-069-lz4-v2";
 
   /** Opaque evidence identity of the versioned-BSA 0x69 frame profile under lz4-java. */
   static final String PORTABLE_BSA_FRAME_PROFILE = "jbsa-bsa-069-lz4-portable-v1";
@@ -208,9 +208,13 @@ public final class Lz4Runtime {
         reason = "platform";
         throw new IllegalStateException();
       }
-      // Reject provider path/name overrides before either provider class can initialize.
+      // Reject provider path/name/backend overrides before either provider class can initialize.
       for (String key :
-          List.of("org.lwjgl.librarypath", "org.lwjgl.libname", "org.lwjgl.lz4.libname")) {
+          List.of(
+              "org.lwjgl.librarypath",
+              "org.lwjgl.libname",
+              "org.lwjgl.lz4.libname",
+              "org.lwjgl.system.memoryBackend")) {
         if (System.getProperty(key) != null) {
           reason = "native-configuration";
           throw new IllegalStateException();
@@ -225,8 +229,13 @@ public final class Lz4Runtime {
         throw new IllegalStateException();
       }
       // Only now, with LWJGL known to resolve, may the native adapter's class be touched.
+      NativeLz4.selectFfmMemoryBackend();
       if (NativeLz4.versionNumber() != 11000) {
         reason = "provider-version";
+        throw new IllegalStateException();
+      }
+      if (!NativeLz4.isFfmMemoryBackend()) {
+        reason = "native-configuration";
         throw new IllegalStateException();
       }
       loaded = true;
